@@ -20,6 +20,11 @@ from search_anything.embed import (
     embed_text_query,
     render_page_image,
 )
+from search_anything.store import (
+    build_store_metadata,
+    compute_store_profile_hash,
+    save_store_metadata,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -49,6 +54,24 @@ def _mock_embed_response(embedding: list[float]) -> MagicMock:
     emb.values = embedding
     mock_resp.embeddings = [emb]
     return mock_resp
+
+
+def _store_metadata(**overrides) -> dict:
+    base = {
+        "model": "m",
+        "dimensions": 4,
+        "dpi": 300,
+        "image_format": "png",
+        "retrieval_task": "search result",
+    }
+    base.update(overrides)
+    return build_store_metadata(**base)
+
+
+def _init_store_metadata(embed_dir: Path, **overrides) -> dict:
+    metadata = _store_metadata(**overrides)
+    save_store_metadata(embed_dir, metadata)
+    return metadata
 
 
 # ---------------------------------------------------------------------------
@@ -89,7 +112,13 @@ class TestComputeDocHash:
 
 
 class TestComputeSettingsHash:
-    _BASE = dict(model="m", dpi=200, image_format="png", dimensions=3072)
+    _BASE = dict(
+        model="m",
+        dpi=200,
+        image_format="png",
+        dimensions=3072,
+        retrieval_task="search result",
+    )
 
     def test_returns_64_char_hex_string(self):
         result = compute_settings_hash(**self._BASE)
@@ -102,11 +131,15 @@ class TestComputeSettingsHash:
         )
 
     def test_matches_manual_sha256(self):
-        settings = {"dimensions": 3072, "dpi": 200, "image_format": "png", "model": "m"}
-        serialized = json.dumps(
-            settings, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        expected = compute_store_profile_hash(
+            build_store_metadata(
+                model="m",
+                dpi=200,
+                image_format="png",
+                dimensions=3072,
+                retrieval_task="search result",
+            )
         )
-        expected = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
         assert compute_settings_hash(**self._BASE) == expected
 
     def test_different_model_different_hash(self):
@@ -127,6 +160,13 @@ class TestComputeSettingsHash:
     def test_different_image_format_different_hash(self):
         h1 = compute_settings_hash(**{**self._BASE, "image_format": "png"})
         h2 = compute_settings_hash(**{**self._BASE, "image_format": "jpeg"})
+        assert h1 != h2
+
+    def test_different_retrieval_task_different_hash(self):
+        h1 = compute_settings_hash(**{**self._BASE, "retrieval_task": "search result"})
+        h2 = compute_settings_hash(
+            **{**self._BASE, "retrieval_task": "question answering"}
+        )
         assert h1 != h2
 
 
@@ -312,9 +352,15 @@ class TestEmbedTextQuery:
         mock_client.models.embed_content.return_value = _mock_embed_response(
             self._EMBEDDING
         )
-        embed_text_query("search query", model="mymodel", api_key="k", dimensions=8)
+        embed_text_query(
+            "search query",
+            model="mymodel",
+            api_key="k",
+            dimensions=8,
+            retrieval_task="question answering",
+        )
         kwargs = mock_client.models.embed_content.call_args.kwargs
-        assert kwargs["contents"] == ["task: search result | query: search query"]
+        assert kwargs["contents"] == ["task: question answering | query: search query"]
         assert kwargs["model"] == "mymodel"
 
     @patch("search_anything.embed.genai.Client")
@@ -397,6 +443,7 @@ class TestEmbedAllPdfs:
         docs_dir = tmp_path / "docs"
         docs_dir.mkdir()
         _make_pdf(docs_dir / "in.pdf", num_pages=1)
+        _init_store_metadata(tmp_path / "embed")
 
         with patch("search_anything.embed.dotenv.load_dotenv"):
             with pytest.raises(RuntimeError, match="Store metadata mismatch"):
@@ -413,6 +460,7 @@ class TestEmbedAllPdfs:
     def test_empty_docs_dir_returns_empty_list(self, tmp_path):
         docs_dir = tmp_path / "docs"
         docs_dir.mkdir()
+        _init_store_metadata(tmp_path / "embed")
         result = embed_all_pdfs(docs_dir, tmp_path / "embed", api_key="k")
         assert result == []
 
@@ -427,6 +475,7 @@ class TestEmbedAllPdfs:
         docs_dir = tmp_path / "docs"
         docs_dir.mkdir()
         _make_pdf(docs_dir / "a.pdf", num_pages=2)
+        _init_store_metadata(tmp_path / "embed")
 
         mock_get_coll.return_value = MagicMock()
         mock_exists.return_value = True  # All pages already in store
@@ -449,6 +498,11 @@ class TestEmbedAllPdfs:
         docs_dir = tmp_path / "docs"
         docs_dir.mkdir()
         _make_pdf(docs_dir / "b.pdf", num_pages=2)
+        _init_store_metadata(
+            tmp_path / "embed",
+            model="test-model",
+            dimensions=4,
+        )
 
         mock_get_coll.return_value = MagicMock()
         mock_exists.return_value = False  # Nothing in store yet
@@ -463,7 +517,6 @@ class TestEmbedAllPdfs:
                 tmp_path / "embed",
                 api_key="testkey",
                 model="test-model",
-                dimensions=4,
                 max_workers=1,
             )
 
@@ -486,6 +539,7 @@ class TestEmbedAllPdfs:
         docs_dir = tmp_path / "docs"
         docs_dir.mkdir()
         pdf = _make_pdf(docs_dir / "c.pdf", num_pages=1)
+        _init_store_metadata(tmp_path / "embed")
 
         mock_get_coll.return_value = MagicMock()
         mock_exists.return_value = False
@@ -518,6 +572,7 @@ class TestEmbedAllPdfs:
         docs_dir.mkdir()
         _make_pdf(docs_dir / "d.pdf", num_pages=1)
         embed_dir = tmp_path / "embed"
+        _init_store_metadata(embed_dir)
 
         mock_get_coll.return_value = MagicMock()
         mock_exists.return_value = False
@@ -546,6 +601,13 @@ class TestEmbedAllPdfs:
         docs_dir = tmp_path / "docs"
         docs_dir.mkdir()
         _make_pdf(docs_dir / "e.pdf", num_pages=1)
+        metadata = _init_store_metadata(
+            tmp_path / "embed",
+            model="test-model",
+            dimensions=4,
+            dpi=150,
+            image_format="png",
+        )
 
         mock_get_coll.return_value = MagicMock()
         mock_exists.return_value = False
@@ -563,13 +625,10 @@ class TestEmbedAllPdfs:
                 model="test-model",
                 dpi=150,
                 image_format="png",
-                dimensions=4,
                 max_workers=1,
             )
 
-        expected_hash = compute_settings_hash(
-            model="test-model", dpi=150, image_format="png", dimensions=4
-        )
+        expected_hash = compute_settings_hash(store_metadata=metadata)
         assert results[0]["metadata"]["settings_hash"] == expected_hash
 
     # -- retry logic --
@@ -584,6 +643,7 @@ class TestEmbedAllPdfs:
         docs_dir = tmp_path / "docs"
         docs_dir.mkdir()
         _make_pdf(docs_dir / "f.pdf", num_pages=1)
+        _init_store_metadata(tmp_path / "embed")
 
         mock_get_coll.return_value = MagicMock()
         mock_exists.return_value = False
@@ -617,6 +677,7 @@ class TestEmbedAllPdfs:
         docs_dir = tmp_path / "docs"
         docs_dir.mkdir()
         _make_pdf(docs_dir / "g.pdf", num_pages=1)
+        _init_store_metadata(tmp_path / "embed")
 
         mock_get_coll.return_value = MagicMock()
         mock_exists.return_value = False
@@ -651,6 +712,7 @@ class TestEmbedAllPdfs:
         docs_dir.mkdir()
         _make_pdf(docs_dir / "p1.pdf", num_pages=1)
         _make_pdf(docs_dir / "p2.pdf", num_pages=2)
+        _init_store_metadata(tmp_path / "embed")
 
         mock_get_coll.return_value = MagicMock()
         mock_exists.return_value = False
@@ -682,6 +744,7 @@ class TestEmbedAllPdfs:
         docs_dir = tmp_path / "docs"
         docs_dir.mkdir()
         _make_pdf(docs_dir / "h.pdf", num_pages=3)
+        _init_store_metadata(tmp_path / "embed")
 
         mock_get_coll.return_value = MagicMock()
         # page 0 exists, pages 1+2 don't
@@ -717,6 +780,7 @@ class TestEmbedAllPdfs:
         nested = docs_dir / "a" / "b"
         nested.mkdir(parents=True)
         _make_pdf(nested / "nested.pdf", num_pages=1)
+        _init_store_metadata(tmp_path / "embed")
 
         mock_get_coll.return_value = MagicMock()
         mock_exists.return_value = False
@@ -758,6 +822,7 @@ class TestEmbedAllPdfs:
         docs_dir = tmp_path / "docs"
         docs_dir.mkdir()
         (docs_dir / "note.md").write_text("# Title\n\nBody", encoding="utf-8")
+        _init_store_metadata(tmp_path / "embed")
 
         mock_get_coll.return_value = MagicMock()
         mock_exists.return_value = False
@@ -794,6 +859,7 @@ class TestEmbedAllPdfs:
         docs_dir.mkdir()
         image_path = docs_dir / "photo.png"
         image_path.write_bytes(b"not-a-real-image")
+        _init_store_metadata(tmp_path / "embed")
 
         mock_get_coll.return_value = MagicMock()
         mock_exists.return_value = False
@@ -837,6 +903,7 @@ class TestEmbedAllPdfs:
         docs_dir = tmp_path / "docs"
         docs_dir.mkdir()
         (docs_dir / "clip.wav").write_bytes(b"abcdefghi")
+        _init_store_metadata(tmp_path / "embed")
 
         mock_get_coll.return_value = MagicMock()
         mock_exists.return_value = False
@@ -879,6 +946,7 @@ class TestEmbedAllPdfs:
         docs_dir = tmp_path / "docs"
         docs_dir.mkdir()
         (docs_dir / "clip.mp4").write_bytes(b"video-bytes")
+        _init_store_metadata(tmp_path / "embed")
 
         mock_get_coll.return_value = MagicMock()
         mock_exists.return_value = False

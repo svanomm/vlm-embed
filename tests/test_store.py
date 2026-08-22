@@ -10,6 +10,8 @@ import chromadb
 import pytest
 
 from search_anything.store import (
+    build_store_metadata,
+    compute_store_profile_hash,
     ensure_store_compatibility,
     get_collection,
     get_cached_embedding,
@@ -17,6 +19,7 @@ from search_anything.store import (
     load_query_cache,
     normalize_query,
     page_exists,
+    require_store_metadata,
     reset_store,
     save_query_cache,
     search,
@@ -92,21 +95,43 @@ class TestStoreMetadataCompatibility:
             tmp_path,
             model="gemini-embedding-2",
             dimensions=3072,
+            dpi=300,
+            image_format="png",
+            retrieval_task="search result",
         )
         assert metadata["provider"] == "google-genai"
-        assert metadata["schema_version"] == "2"
+        assert metadata["schema_version"] == "3"
+        assert metadata["dpi"] == 300
+        assert metadata["retrieval_task"] == "search result"
 
         loaded = load_store_metadata(tmp_path)
         assert loaded == metadata
+
+    def test_missing_metadata_raises_when_initialization_disabled(self, tmp_path):
+        with pytest.raises(RuntimeError, match="Run 'search init'"):
+            ensure_store_compatibility(
+                tmp_path,
+                model="gemini-embedding-2",
+                dimensions=3072,
+                dpi=300,
+                image_format="png",
+                retrieval_task="search result",
+                initialize_if_missing=False,
+            )
 
     def test_raises_on_provider_mismatch(self, tmp_path):
         (tmp_path / "store_meta.json").write_text(
             json.dumps(
                 {
                     "provider": "other-provider",
-                    "schema_version": "2",
+                    "schema_version": "3",
                     "model": "gemini-embedding-2",
                     "dimensions": 3072,
+                    "dpi": 300,
+                    "image_format": "png",
+                    "retrieval_task": "search result",
+                    "query_template_version": "gemini-embedding-2-retrieval-v1",
+                    "document_template_version": "gemini-embedding-2-retrieval-v1",
                 }
             ),
             encoding="utf-8",
@@ -117,7 +142,45 @@ class TestStoreMetadataCompatibility:
                 tmp_path,
                 model="gemini-embedding-2",
                 dimensions=3072,
+                dpi=300,
+                image_format="png",
+                retrieval_task="search result",
             )
+
+    def test_raises_on_model_mismatch(self, tmp_path):
+        (tmp_path / "store_meta.json").write_text(
+            json.dumps(
+                build_store_metadata(
+                    model="old-model",
+                    dimensions=3072,
+                    dpi=300,
+                    image_format="png",
+                    retrieval_task="search result",
+                )
+            ),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(RuntimeError, match="model: expected 'gemini-embedding-2'"):
+            ensure_store_compatibility(
+                tmp_path,
+                model="gemini-embedding-2",
+                dimensions=3072,
+                dpi=300,
+                image_format="png",
+                retrieval_task="search result",
+            )
+
+    def test_require_store_metadata_raises_when_missing(self, tmp_path):
+        with pytest.raises(RuntimeError, match="Run 'search init'"):
+            require_store_metadata(tmp_path)
+
+    def test_profile_hash_changes_with_retrieval_task(self):
+        search_profile = build_store_metadata(retrieval_task="search result")
+        qa_profile = build_store_metadata(retrieval_task="question answering")
+        assert compute_store_profile_hash(search_profile) != compute_store_profile_hash(
+            qa_profile
+        )
 
 
 class TestResetStore:
@@ -126,7 +189,15 @@ class TestResetStore:
         (tmp_path / "db" / "chroma.sqlite3").write_text("db", encoding="utf-8")
         (tmp_path / "query_cache.json").write_text("{}", encoding="utf-8")
         (tmp_path / "store_meta.json").write_text(
-            '{"provider":"google-genai","schema_version":"2","model":"m","dimensions":1}',
+            json.dumps(
+                build_store_metadata(
+                    model="m",
+                    dimensions=1,
+                    dpi=300,
+                    image_format="png",
+                    retrieval_task="search result",
+                )
+            ),
             encoding="utf-8",
         )
         (tmp_path / "images" / "x").mkdir(parents=True)
@@ -144,7 +215,15 @@ class TestResetStore:
         (tmp_path / "db").mkdir(parents=True)
         (tmp_path / "query_cache.json").write_text("{}", encoding="utf-8")
         (tmp_path / "store_meta.json").write_text(
-            '{"provider":"google-genai","schema_version":"2","model":"m","dimensions":1}',
+            json.dumps(
+                build_store_metadata(
+                    model="m",
+                    dimensions=1,
+                    dpi=300,
+                    image_format="png",
+                    retrieval_task="search result",
+                )
+            ),
             encoding="utf-8",
         )
         (tmp_path / "images" / "x").mkdir(parents=True)
@@ -156,27 +235,29 @@ class TestResetStore:
         assert (tmp_path / "store_meta.json").exists() is False
         assert (tmp_path / "images").exists() is True
 
-    def test_updates_model_without_failing(self, tmp_path):
+    def test_model_mismatch_now_fails(self, tmp_path):
         (tmp_path / "store_meta.json").write_text(
             json.dumps(
-                {
-                    "provider": "google-genai",
-                    "schema_version": "2",
-                    "model": "old-model",
-                    "dimensions": 3072,
-                }
+                build_store_metadata(
+                    model="old-model",
+                    dimensions=3072,
+                    dpi=300,
+                    image_format="png",
+                    retrieval_task="search result",
+                )
             ),
             encoding="utf-8",
         )
 
-        ensure_store_compatibility(
-            tmp_path,
-            model="gemini-embedding-2",
-            dimensions=3072,
-        )
-        updated = load_store_metadata(tmp_path)
-        assert updated is not None
-        assert updated["model"] == "gemini-embedding-2"
+        with pytest.raises(RuntimeError, match="Store metadata mismatch"):
+            ensure_store_compatibility(
+                tmp_path,
+                model="gemini-embedding-2",
+                dimensions=3072,
+                dpi=300,
+                image_format="png",
+                retrieval_task="search result",
+            )
 
     def test_raises_on_corrupt_metadata_file(self, tmp_path):
         (tmp_path / "store_meta.json").write_text("not-json", encoding="utf-8")
@@ -420,3 +501,22 @@ class TestGetSetCachedEmbedding:
             tmp_path, "hello", self._MODEL, self._DIM, cache=preloaded
         )
         assert result == self._EMB
+
+    def test_profile_hash_isolates_cache_entries(self, tmp_path):
+        profile_a = compute_store_profile_hash(
+            build_store_metadata(retrieval_task="search result")
+        )
+        profile_b = compute_store_profile_hash(
+            build_store_metadata(retrieval_task="question answering")
+        )
+        set_cached_embedding(
+            tmp_path,
+            "hello",
+            embedding=self._EMB,
+            profile_hash=profile_a,
+        )
+        assert (
+            get_cached_embedding(tmp_path, "hello", profile_hash=profile_a)
+            == self._EMB
+        )
+        assert get_cached_embedding(tmp_path, "hello", profile_hash=profile_b) is None

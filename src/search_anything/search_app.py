@@ -13,18 +13,18 @@ import dotenv
 import gradio as gr
 
 from search_anything.contract import (
-    DEFAULT_DIMENSIONS,
     DEFAULT_EMBED_DIR,
-    DEFAULT_MODEL,
     DEFAULT_USE_ENTERPRISE,
     ENV_API_KEY,
     ENV_USE_ENTERPRISE,
 )
 from search_anything.embed import embed_text_query
 from search_anything.store import (
+    compute_store_profile_hash,
     ensure_store_compatibility,
     get_cached_embedding,
     get_collection,
+    require_store_metadata,
     search,
     set_cached_embedding,
 )
@@ -150,7 +150,7 @@ def _build_intro_markdown() -> str:
     )
 
 
-def _build_database_summary(collection) -> str:
+def _build_database_summary(collection, store_metadata: dict | None = None) -> str:
     """Return a markdown summary of indexed files and stored chunks."""
     chunk_count = collection.count()
     raw_metadatas = collection.get(include=["metadatas"]).get("metadatas") or []
@@ -176,11 +176,15 @@ def _build_database_summary(collection) -> str:
         file_counts[modality] += 1
 
     total_files = sum(file_counts.values())
-    return "\n".join(
+    lines = [
+        "## Database Summary",
+        f"- Indexed files: {total_files}",
+        f"- Indexed chunks: {chunk_count}",
+    ]
+    if store_metadata is not None:
+        lines.append(f"- Retrieval task: {store_metadata['retrieval_task']}")
+    lines.extend(
         [
-            "## Database Summary",
-            f"- Indexed files: {total_files}",
-            f"- Indexed chunks: {chunk_count}",
             f"- PDFs: {file_counts['pdf']}",
             f"- Text files: {file_counts['text']}",
             f"- Images: {file_counts['image']}",
@@ -189,6 +193,7 @@ def _build_database_summary(collection) -> str:
             f"- Other files: {file_counts['unknown']}",
         ]
     )
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -200,8 +205,7 @@ def make_search_fn(
     collection,
     *,
     api_key: str,
-    model: str,
-    dimensions: int,
+    store_metadata: dict,
     embed_dir: Path | None = None,
 ):
     """Return a callable ``(query, n_results) -> list[tuple]`` for the search UI.
@@ -216,14 +220,17 @@ def make_search_fn(
     Args:
         collection: ChromaDB ``Collection`` object.
         api_key: Google API key.
-        model: Embedding model identifier.
-        dimensions: Embedding dimensionality.
+        store_metadata: Persisted store profile controlling query semantics.
         embed_dir: Root embeddings directory used to persist the query cache.
             When ``None`` caching is disabled.
 
     Returns:
         A function ``(query: str, n_results: int) -> list[tuple]``.
     """
+    model = str(store_metadata["model"])
+    dimensions = int(store_metadata["dimensions"])
+    retrieval_task = str(store_metadata["retrieval_task"])
+    profile_hash = compute_store_profile_hash(store_metadata)
 
     def _run_search(query: str, n_results: int) -> list[tuple]:
         if not query.strip():
@@ -234,7 +241,11 @@ def make_search_fn(
         safe_n = min(int(n_results), count)
 
         if embed_dir is not None:
-            query_embedding = get_cached_embedding(embed_dir, query, model, dimensions)
+            query_embedding = get_cached_embedding(
+                embed_dir,
+                query,
+                profile_hash=profile_hash,
+            )
         else:
             query_embedding = None
 
@@ -244,10 +255,14 @@ def make_search_fn(
                 model=model,
                 api_key=api_key,
                 dimensions=dimensions,
+                retrieval_task=retrieval_task,
             )
             if embed_dir is not None:
                 set_cached_embedding(
-                    embed_dir, query, model, dimensions, query_embedding
+                    embed_dir,
+                    query,
+                    embedding=query_embedding,
+                    profile_hash=profile_hash,
                 )
 
         results = search(collection, query_embedding, n_results=safe_n)
@@ -264,34 +279,42 @@ def make_search_fn(
 def build_search_app(
     embed_dir: Path,
     api_key: str,
-    model: str,
-    dimensions: int,
+    model: str | None = None,
+    dimensions: int | None = None,
 ) -> gr.Blocks:
     """Build and return the Gradio Blocks demo (does not launch it).
 
     Args:
         embed_dir: Root embeddings directory containing the ChromaDB database.
         api_key: Google API key used to embed the text query.
-        model: Embedding model identifier.
-        dimensions: Embedding dimensionality.
+        model: Optional runtime check against the stored embedding model.
+        dimensions: Optional runtime check against the stored embedding dimensions.
 
     Returns:
         A :class:`gradio.Blocks` instance.
     """
+    store_metadata = require_store_metadata(embed_dir)
     ensure_store_compatibility(
         embed_dir,
-        model=model,
-        dimensions=dimensions,
+        model=store_metadata["model"] if model is None else model,
+        dimensions=(
+            store_metadata["dimensions"] if dimensions is None else dimensions
+        ),
+        dpi=store_metadata["dpi"],
+        image_format=store_metadata["image_format"],
+        retrieval_task=store_metadata["retrieval_task"],
+        query_template_version=store_metadata["query_template_version"],
+        document_template_version=store_metadata["document_template_version"],
+        initialize_if_missing=False,
     )
     collection = get_collection(embed_dir)
     _run_search = make_search_fn(
         collection,
         api_key=api_key,
-        model=model,
-        dimensions=dimensions,
+        store_metadata=store_metadata,
         embed_dir=embed_dir,
     )
-    database_summary = _build_database_summary(collection)
+    database_summary = _build_database_summary(collection, store_metadata=store_metadata)
 
     with gr.Blocks(title="search-anything — Multimodal Semantic Search") as demo:
         gr.Markdown(_build_intro_markdown())
@@ -344,8 +367,8 @@ def build_search_app(
 def launch_search_app(
     embed_dir: Path = DEFAULT_EMBED_DIR,
     api_key: str = "",
-    model: str = DEFAULT_MODEL,
-    dimensions: int = DEFAULT_DIMENSIONS,
+    model: str | None = None,
+    dimensions: int | None = None,
     port: int = 7860,
 ) -> None:
     """Build and launch the Gradio search UI.
@@ -356,8 +379,8 @@ def launch_search_app(
         embed_dir: Root embeddings directory.
         api_key: Google API key.  Falls back to the ``GOOGLE_API_KEY``
             environment variable when empty.
-        model: Embedding model identifier.
-        dimensions: Embedding dimensionality.
+        model: Optional runtime check against the stored embedding model.
+        dimensions: Optional runtime check against the stored embedding dimensions.
         port: Local port on which to serve the Gradio app.
     """
     dotenv.load_dotenv()

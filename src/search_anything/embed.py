@@ -19,6 +19,7 @@ from tqdm import tqdm
 
 from search_anything.contract import (
     DEFAULT_DIMENSIONS,
+    DEFAULT_DOCUMENT_TEMPLATE_VERSION,
     DEFAULT_DPI,
     DEFAULT_DOCS_DIR,
     DEFAULT_EMBED_DIR,
@@ -26,11 +27,14 @@ from search_anything.contract import (
     DEFAULT_MAX_RETRIES,
     DEFAULT_MAX_WORKERS,
     DEFAULT_MODEL,
+    DEFAULT_QUERY_TEMPLATE_VERSION,
+    DEFAULT_RETRIEVAL_TASK,
     DEFAULT_USE_ENTERPRISE,
     ENV_API_KEY,
     ENV_USE_ENTERPRISE,
     EmbedResult,
     PageMetadata,
+    StoreMetadata,
     get_doc_images_dir,
 )
 
@@ -222,7 +226,16 @@ def _build_audio_byte_windows(total_size: int) -> list[tuple[int, int]]:
     return windows
 
 
-def _format_document_text(text: str, title: str | None = None) -> str:
+def prepare_query_text(
+    query: str,
+    retrieval_task: str = DEFAULT_RETRIEVAL_TASK,
+) -> str:
+    """Format a query string using Gemini retrieval guidance."""
+    normalized_task = retrieval_task.strip() or DEFAULT_RETRIEVAL_TASK
+    return f"task: {normalized_task} | query: {query}"
+
+
+def prepare_text_document(text: str, title: str | None = None) -> str:
     """Format text input using Gemini retrieval guidance for documents."""
     normalized_title = (title or "").strip() or "none"
     return f"title: {normalized_title} | text: {text}"
@@ -254,35 +267,52 @@ def compute_doc_hash(pdf_path: Path | str) -> str:
 
 def compute_settings_hash(
     *,
-    model: str,
-    dpi: int,
-    image_format: str,
-    dimensions: int,
+    model: str | None = None,
+    dpi: int | None = None,
+    image_format: str | None = None,
+    dimensions: int | None = None,
+    retrieval_task: str = DEFAULT_RETRIEVAL_TASK,
+    query_template_version: str = DEFAULT_QUERY_TEMPLATE_VERSION,
+    document_template_version: str = DEFAULT_DOCUMENT_TEMPLATE_VERSION,
+    store_metadata: StoreMetadata | None = None,
 ) -> str:
-    """Return a stable SHA-256 hex digest for the given embedding settings.
+    """Return a stable SHA-256 hex digest for the persisted embedding profile.
 
-    The settings are JSON-serialised with sorted keys so that the hash is
-    independent of the order in which keyword arguments are supplied.
+    The returned hash matches the store profile hash used for query caching
+    and persisted page metadata.
 
     Args:
         model: Embedding model identifier.
         dpi: Page render resolution.
         image_format: Image format used for rendering (``"png"`` or ``"jpeg"``).
         dimensions: Number of embedding dimensions requested.
+        retrieval_task: Persisted retrieval task for query formatting.
+        query_template_version: Persisted query template version marker.
+        document_template_version: Persisted document template version marker.
+        store_metadata: Full persisted store profile. When provided, explicit
+            setting args are ignored.
 
     Returns:
         64-character lowercase hex string.
     """
-    settings: dict[str, str | int] = {
-        "dimensions": dimensions,
-        "dpi": dpi,
-        "image_format": image_format,
-        "model": model,
-    }
-    serialized = json.dumps(
-        settings, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-    )
-    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    from search_anything.store import build_store_metadata, compute_store_profile_hash  # noqa: PLC0415
+
+    if store_metadata is None:
+        if None in {model, dpi, image_format, dimensions}:
+            raise TypeError(
+                "Either store_metadata or model/dpi/image_format/dimensions must be provided."
+            )
+        store_metadata = build_store_metadata(
+            model=str(model),
+            dimensions=int(dimensions),
+            dpi=int(dpi),
+            image_format=str(image_format),
+            retrieval_task=retrieval_task,
+            query_template_version=query_template_version,
+            document_template_version=document_template_version,
+        )
+
+    return compute_store_profile_hash(store_metadata)
 
 
 def render_page_image(
@@ -391,7 +421,7 @@ def embed_text_document(
     dimensions: int,
 ) -> list[float]:
     """Embed document text with Gemini-recommended retrieval formatting."""
-    prepared = _format_document_text(text, title=title)
+    prepared = prepare_text_document(text, title=title)
     client = _build_genai_client(api_key)
     response = client.models.embed_content(
         model=model,
@@ -440,6 +470,7 @@ def embed_text_query(
     model: str,
     api_key: str,
     dimensions: int,
+    retrieval_task: str = DEFAULT_RETRIEVAL_TASK,
 ) -> list[float]:
     """Embed a text query using the Google Gemini API.
 
@@ -455,7 +486,7 @@ def embed_text_query(
     Returns:
         Embedding vector as a list of floats.
     """
-    prepared = f"task: search result | query: {text}"
+    prepared = prepare_query_text(text, retrieval_task=retrieval_task)
     client = _build_genai_client(api_key)
     response = client.models.embed_content(
         model=model,
@@ -470,10 +501,11 @@ def embed_all_pdfs(
     embed_dir: Path = DEFAULT_EMBED_DIR,
     *,
     api_key: str | None = None,
-    model: str = DEFAULT_MODEL,
-    dpi: int = DEFAULT_DPI,
-    image_format: str = DEFAULT_IMAGE_FORMAT,
-    dimensions: int = DEFAULT_DIMENSIONS,
+    model: str | None = None,
+    dpi: int | None = None,
+    image_format: str | None = None,
+    dimensions: int | None = None,
+    retrieval_task: str | None = None,
     max_workers: int = DEFAULT_MAX_WORKERS,
     max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> list[EmbedResult]:
@@ -488,10 +520,11 @@ def embed_all_pdfs(
         embed_dir: Root directory for embedding artefacts (image cache + DB).
         api_key: Google API key; overrides the ``GOOGLE_API_KEY``
             environment variable and any ``.env`` file.
-        model: Embedding model identifier.
-        dpi: PDF page render resolution in dots per inch.
-        image_format: Image format for PDF rendering (``"png"`` or ``"jpeg"``).
-        dimensions: Number of embedding dimensions to request.
+        model: Optional runtime check against the stored embedding model.
+        dpi: Optional runtime check against the stored PDF render DPI.
+        image_format: Optional runtime check against the stored image format.
+        dimensions: Optional runtime check against the stored embedding dimensions.
+        retrieval_task: Optional runtime check against the stored retrieval task.
         max_workers: Thread pool size for parallel embedding.
         max_retries: Number of attempts per task before raising an error.
 
@@ -524,22 +557,35 @@ def embed_all_pdfs(
     if not docs_dir.exists():
         raise FileNotFoundError(f"Docs directory not found: {docs_dir}")
 
+    stored_profile = _store.require_store_metadata(embed_dir)
+    _store.ensure_store_compatibility(
+        embed_dir,
+        model=stored_profile["model"] if model is None else model,
+        dimensions=stored_profile["dimensions"] if dimensions is None else dimensions,
+        dpi=stored_profile["dpi"] if dpi is None else dpi,
+        image_format=(
+            stored_profile["image_format"] if image_format is None else image_format
+        ),
+        retrieval_task=(
+            stored_profile["retrieval_task"]
+            if retrieval_task is None
+            else retrieval_task
+        ),
+        query_template_version=stored_profile["query_template_version"],
+        document_template_version=stored_profile["document_template_version"],
+        initialize_if_missing=False,
+    )
+
+    model = stored_profile["model"]
+    dpi = stored_profile["dpi"]
+    image_format = stored_profile["image_format"]
+    dimensions = stored_profile["dimensions"]
+
     source_files = _iter_supported_files(docs_dir)
     if not source_files:
         return []
 
-    settings_hash = compute_settings_hash(
-        model=model,
-        dpi=dpi,
-        image_format=image_format,
-        dimensions=dimensions,
-    )
-
-    _store.ensure_store_compatibility(
-        embed_dir,
-        model=model,
-        dimensions=dimensions,
-    )
+    settings_hash = compute_settings_hash(store_metadata=stored_profile)
     collection = _store.get_collection(embed_dir)
 
     # Build all pending tasks for recursive multimodal ingestion.

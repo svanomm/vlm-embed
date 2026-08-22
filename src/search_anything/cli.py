@@ -18,6 +18,7 @@ from search_anything.contract import (
     DEFAULT_MAX_RETRIES,
     DEFAULT_MAX_WORKERS,
     DEFAULT_MODEL,
+    DEFAULT_RETRIEVAL_TASK,
     DEFAULT_USE_ENTERPRISE,
     ENV_API_KEY,
     ENV_DIMENSIONS,
@@ -53,7 +54,7 @@ _BANNER = (
 )
 
 _MENU_OPTIONS = [
-    ("1", "Init          — create docs/ and embeddings/ structure"),
+    ("1", "Init          — create docs/, embeddings/, and the store profile"),
     ("2", "Embed         — recursively process supported files"),
     ("3", "Search        — launch the Gradio semantic search UI"),
     ("4", "Estimate cost — estimate embedding cost for docs/"),
@@ -156,9 +157,28 @@ def _estimate_pending_embedding_cost(
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    """Create the standard search-anything workspace directory structure."""
+    """Create the standard workspace directories and persist the store profile."""
+    from search_anything.store import ensure_store_compatibility  # noqa: PLC0415
+
+    dotenv.load_dotenv()
+
     docs_dir = Path(args.docs_dir)
     embed_dir = Path(args.embed_dir)
+    model = _resolve_str(getattr(args, "model", None), ENV_MODEL, DEFAULT_MODEL)
+    dpi = _resolve_int(getattr(args, "dpi", None), ENV_DPI, DEFAULT_DPI)
+    image_format = _resolve_str(
+        getattr(args, "image_format", None),
+        ENV_IMAGE_FORMAT,
+        DEFAULT_IMAGE_FORMAT,
+    )
+    dimensions = _resolve_int(
+        getattr(args, "dimensions", None),
+        ENV_DIMENSIONS,
+        DEFAULT_DIMENSIONS,
+    )
+    retrieval_task = (
+        getattr(args, "retrieval_task", None) or DEFAULT_RETRIEVAL_TASK
+    ).strip() or DEFAULT_RETRIEVAL_TASK
 
     print(f"\n{_BOLD}Initialising project structure…{_R}\n")
 
@@ -170,6 +190,23 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     for s in statuses:
         _print_path_status(s.label, s.path, s.exists)
+
+    metadata = ensure_store_compatibility(
+        embed_dir,
+        model=model,
+        dimensions=dimensions,
+        dpi=dpi,
+        image_format=image_format,
+        retrieval_task=retrieval_task,
+        initialize_if_missing=True,
+    )
+
+    print(f"\n{_BOLD}Store profile{_R}")
+    print(f"  {_DIM}model:{_R} {metadata['model']}")
+    print(f"  {_DIM}dimensions:{_R} {metadata['dimensions']}")
+    print(f"  {_DIM}dpi:{_R} {metadata['dpi']}")
+    print(f"  {_DIM}image format:{_R} {metadata['image_format']}")
+    print(f"  {_DIM}retrieval task:{_R} {metadata['retrieval_task']}")
 
     print(
         f"\n{_GREEN}Done.{_R} Drop supported files into {_BOLD}{docs_dir}{_R} "
@@ -186,28 +223,24 @@ def cmd_init(args: argparse.Namespace) -> int:
 def cmd_embed(args: argparse.Namespace) -> int:
     """Embed all unprocessed supported files into the ChromaDB vector store."""
     from search_anything.embed import embed_all_pdfs  # noqa: PLC0415
+    from search_anything.store import require_store_metadata  # noqa: PLC0415
 
     dotenv.load_dotenv()
     _ensure_google_enterprise_env()
 
-    api_key = _resolve_str(args.api_key, ENV_API_KEY, "")
-    model = _resolve_str(args.model, ENV_MODEL, DEFAULT_MODEL)
-    dpi = _resolve_int(args.dpi, ENV_DPI, DEFAULT_DPI)
-    image_format = _resolve_str(
-        args.image_format, ENV_IMAGE_FORMAT, DEFAULT_IMAGE_FORMAT
-    )
-    dimensions = _resolve_int(args.dimensions, ENV_DIMENSIONS, DEFAULT_DIMENSIONS)
+    api_key = args.api_key
     max_workers = _resolve_int(args.max_workers, ENV_MAX_WORKERS, DEFAULT_MAX_WORKERS)
     max_retries = _resolve_int(args.max_retries, ENV_MAX_RETRIES, DEFAULT_MAX_RETRIES)
 
     docs_dir = Path(args.docs_dir)
     embed_dir = Path(args.embed_dir)
+    metadata = require_store_metadata(embed_dir)
 
     print(f"\n{_BOLD}Estimating embedding cost for pending PDF pages…{_R}\n")
     estimate = _estimate_pending_embedding_cost(
         docs_dir=docs_dir,
         embed_dir=embed_dir,
-        dpi=dpi,
+        dpi=metadata["dpi"],
     )
 
     if estimate["per_file"]:
@@ -219,7 +252,7 @@ def cmd_embed(args: argparse.Namespace) -> int:
         print(f"  Total tokens:    {_BOLD}{estimate['total_tokens']:,}{_R}")
         print(f"  Estimated cost:  {_BOLD}{_GREEN}${estimate['estimated_usd']:.4f}{_R}")
         print(
-            f"\n  {_DIM}Disclaimer: estimate based on ~${0.2}/M tokens at {dpi} DPI "
+            f"\n  {_DIM}Disclaimer: estimate based on ~${0.2}/M tokens at {metadata['dpi']} DPI "
             f"(US Letter page size). Actual cost may vary.{_R}\n"
         )
     else:
@@ -240,10 +273,6 @@ def cmd_embed(args: argparse.Namespace) -> int:
         docs_dir,
         embed_dir,
         api_key=api_key or None,
-        model=model,
-        dpi=dpi,
-        image_format=image_format,
-        dimensions=dimensions,
         max_workers=max_workers,
         max_retries=max_retries,
     )
@@ -261,15 +290,10 @@ def cmd_search(args: argparse.Namespace) -> int:
     """Launch the Gradio semantic search UI."""
     from search_anything.search_app import launch_search_app  # noqa: PLC0415
 
-    # launch_search_app calls dotenv.load_dotenv() internally; load it here
-    # too so that env-var fallback for model/dimensions works correctly.
     dotenv.load_dotenv()
     _ensure_google_enterprise_env()
 
-    # api_key: pass as-is (empty string means launch_search_app will use env).
     api_key = args.api_key or ""
-    model = _resolve_str(args.model, ENV_MODEL, DEFAULT_MODEL)
-    dimensions = _resolve_int(args.dimensions, ENV_DIMENSIONS, DEFAULT_DIMENSIONS)
     embed_dir = Path(args.embed_dir)
     port = args.port
 
@@ -277,8 +301,6 @@ def cmd_search(args: argparse.Namespace) -> int:
     launch_search_app(
         embed_dir=embed_dir,
         api_key=api_key,
-        model=model,
-        dimensions=dimensions,
         port=port,
     )
     return 0
@@ -384,6 +406,11 @@ def _interactive_menu() -> int:
             ns = argparse.Namespace(
                 docs_dir=str(DEFAULT_DOCS_DIR),
                 embed_dir=str(DEFAULT_EMBED_DIR),
+                model=None,
+                dpi=None,
+                image_format=None,
+                dimensions=None,
+                retrieval_task=DEFAULT_RETRIEVAL_TASK,
             )
             cmd_init(ns)
         elif choice == "2":
@@ -391,10 +418,6 @@ def _interactive_menu() -> int:
                 docs_dir=str(DEFAULT_DOCS_DIR),
                 embed_dir=str(DEFAULT_EMBED_DIR),
                 api_key=None,
-                model=None,
-                dpi=None,
-                image_format=None,
-                dimensions=None,
                 max_workers=None,
                 max_retries=None,
                 yes=False,
@@ -404,8 +427,6 @@ def _interactive_menu() -> int:
             ns = argparse.Namespace(
                 embed_dir=str(DEFAULT_EMBED_DIR),
                 api_key=None,
-                model=None,
-                dimensions=None,
                 port=7860,
             )
             cmd_search(ns)
@@ -435,7 +456,10 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="subcommand")
 
     # --- init ---
-    p_init = sub.add_parser("init", help="Create the project directory structure.")
+    p_init = sub.add_parser(
+        "init",
+        help="Create the project directory structure and initialize the store profile.",
+    )
     p_init.add_argument(
         "--docs-dir",
         default=str(DEFAULT_DOCS_DIR),
@@ -446,6 +470,37 @@ def _build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_EMBED_DIR),
         help=f"Embeddings directory (default: {DEFAULT_EMBED_DIR}).",
     )
+    p_init.add_argument(
+        "--model",
+        default=None,
+        help=f"Embedding model for this store (default: {DEFAULT_MODEL}).",
+    )
+    p_init.add_argument(
+        "--dpi",
+        type=int,
+        default=None,
+        help=f"Render DPI for this store (default: {DEFAULT_DPI}).",
+    )
+    p_init.add_argument(
+        "--format",
+        dest="image_format",
+        default=None,
+        help=f"Image format for this store: png or jpeg (default: {DEFAULT_IMAGE_FORMAT}).",
+    )
+    p_init.add_argument(
+        "--dimensions",
+        type=int,
+        default=None,
+        help=f"Embedding dimensions for this store (default: {DEFAULT_DIMENSIONS}).",
+    )
+    p_init.add_argument(
+        "--retrieval-task",
+        default=DEFAULT_RETRIEVAL_TASK,
+        help=(
+            "Retrieval task label persisted with this store "
+            f"(default: {DEFAULT_RETRIEVAL_TASK})."
+        ),
+    )
 
     # --- embed ---
     p_embed = sub.add_parser(
@@ -455,29 +510,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_embed.add_argument("--docs-dir", default=str(DEFAULT_DOCS_DIR))
     p_embed.add_argument("--embed-dir", default=str(DEFAULT_EMBED_DIR))
     p_embed.add_argument("--api-key", default=None, help="Google API key.")
-    p_embed.add_argument(
-        "--model",
-        default=None,
-        help=f"Embedding model (default: {DEFAULT_MODEL}).",
-    )
-    p_embed.add_argument(
-        "--dpi",
-        type=int,
-        default=None,
-        help=f"Render DPI (default: {DEFAULT_DPI}).",
-    )
-    p_embed.add_argument(
-        "--format",
-        dest="image_format",
-        default=None,
-        help=f"Image format: png or jpeg (default: {DEFAULT_IMAGE_FORMAT}).",
-    )
-    p_embed.add_argument(
-        "--dimensions",
-        type=int,
-        default=None,
-        help=f"Embedding dimensions (default: {DEFAULT_DIMENSIONS}).",
-    )
     p_embed.add_argument(
         "--max-workers",
         type=int,
@@ -501,17 +533,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_search = sub.add_parser("search", help="Launch the Gradio semantic search UI.")
     p_search.add_argument("--embed-dir", default=str(DEFAULT_EMBED_DIR))
     p_search.add_argument("--api-key", default=None, help="Google API key.")
-    p_search.add_argument(
-        "--model",
-        default=None,
-        help=f"Embedding model (default: {DEFAULT_MODEL}).",
-    )
-    p_search.add_argument(
-        "--dimensions",
-        type=int,
-        default=None,
-        help=f"Embedding dimensions (default: {DEFAULT_DIMENSIONS}).",
-    )
     p_search.add_argument(
         "--port",
         type=int,

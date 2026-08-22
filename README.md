@@ -71,6 +71,12 @@ Initialize workspace directories:
 uv run search init
 ```
 
+Initialize with an explicit retrieval profile:
+
+```bash
+uv run search init --retrieval-task "search result"
+```
+
 Embed recursively from `docs/`:
 
 ```bash
@@ -108,16 +114,16 @@ uv run search
 Subcommands:
 
 ```bash
-uv run search init [--docs-dir] [--embed-dir]
-uv run search embed [--docs-dir] [--embed-dir] [--api-key] [--model] [--dpi] [--format] [--dimensions] [--max-workers] [--max-retries] [-y]
-uv run search search [--embed-dir] [--api-key] [--model] [--dimensions] [--port]
+uv run search init [--docs-dir] [--embed-dir] [--model] [--dpi] [--format] [--dimensions] [--retrieval-task]
+uv run search embed [--docs-dir] [--embed-dir] [--api-key] [--max-workers] [--max-retries] [-y]
+uv run search search [--embed-dir] [--api-key] [--port]
 uv run search estimate-cost [--docs-dir] [--dpi]
 uv run search reset-store [--embed-dir] [-y]
 ```
 
 ## Search UI Notes
 
-- Query embeddings use Gemini retrieval prompt formatting.
+- Query embeddings use the retrieval task persisted in `embeddings/store_meta.json`.
 - Results display image previews when available.
 - Non-image modalities render generated placeholder tiles with modality-aware captions.
 - Query embeddings are cached on disk (`embeddings/query_cache.json`).
@@ -128,9 +134,16 @@ The project persists store metadata (`embeddings/store_meta.json`) and validates
 
 - provider
 - schema version
+- model
 - dimensions
+- dpi
+- image format
+- retrieval task
+- query/document template versions
 
-On mismatch, embedding/search fails fast with a clear reset instruction.
+`search init` defines the store profile. `search embed` and `search search` reuse it automatically.
+
+On mismatch, embedding/search fails fast with a clear reset instruction. To change the profile, use a new embeddings directory or run `uv run search reset-store -y` followed by `uv run search init`.
 
 ## Development
 

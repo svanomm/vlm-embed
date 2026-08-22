@@ -38,10 +38,13 @@ DEFAULT_DIMENSIONS = 3072
 DEFAULT_MAX_WORKERS = 4
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_USE_ENTERPRISE = True
+DEFAULT_RETRIEVAL_TASK = "search result"
+DEFAULT_QUERY_TEMPLATE_VERSION = "gemini-embedding-2-retrieval-v1"
+DEFAULT_DOCUMENT_TEMPLATE_VERSION = "gemini-embedding-2-retrieval-v1"
 
 # Provider and schema constants
 EMBEDDING_PROVIDER = "google-genai"
-STORE_SCHEMA_VERSION = "2"
+STORE_SCHEMA_VERSION = "3"
 
 # ---------------------------------------------------------------------------
 # Path helpers
@@ -108,12 +111,20 @@ class SearchResult(TypedDict):
 
 
 class StoreMetadata(TypedDict):
-    """Metadata persisted for validating vector-store compatibility."""
+    """Persisted embedding-store profile used for compatibility checks."""
 
     provider: str
     schema_version: str
     model: str
     dimensions: int
+    dpi: int
+    image_format: str
+    retrieval_task: str
+    query_template_version: str
+    document_template_version: str
+
+
+StoreProfile = StoreMetadata
 
 
 # ---------------------------------------------------------------------------

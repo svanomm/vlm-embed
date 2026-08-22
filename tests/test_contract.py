@@ -6,6 +6,7 @@ import pytest
 
 from search_anything.contract import (
     DEFAULT_DIMENSIONS,
+    DEFAULT_DOCUMENT_TEMPLATE_VERSION,
     DEFAULT_DPI,
     DEFAULT_DOCS_DIR,
     DEFAULT_EMBED_DIR,
@@ -13,6 +14,8 @@ from search_anything.contract import (
     DEFAULT_MAX_RETRIES,
     DEFAULT_MAX_WORKERS,
     DEFAULT_MODEL,
+    DEFAULT_QUERY_TEMPLATE_VERSION,
+    DEFAULT_RETRIEVAL_TASK,
     DEFAULT_USE_ENTERPRISE,
     EMBEDDING_PROVIDER,
     ENV_API_KEY,
@@ -64,11 +67,23 @@ class TestDefaults:
     def test_use_enterprise_default(self):
         assert DEFAULT_USE_ENTERPRISE is True
 
+    def test_retrieval_task_default(self):
+        assert DEFAULT_RETRIEVAL_TASK == "search result"
+
+    def test_query_template_version_default(self):
+        assert DEFAULT_QUERY_TEMPLATE_VERSION == "gemini-embedding-2-retrieval-v1"
+
+    def test_document_template_version_default(self):
+        assert (
+            DEFAULT_DOCUMENT_TEMPLATE_VERSION
+            == "gemini-embedding-2-retrieval-v1"
+        )
+
     def test_embedding_provider(self):
         assert EMBEDDING_PROVIDER == "google-genai"
 
     def test_schema_version(self):
-        assert STORE_SCHEMA_VERSION == "2"
+        assert STORE_SCHEMA_VERSION == "3"
 
 
 class TestEnvVarNames:
@@ -186,9 +201,15 @@ class TestTypedDicts:
     def test_store_metadata_structure(self):
         metadata: StoreMetadata = {
             "provider": "google-genai",
-            "schema_version": "2",
+            "schema_version": "3",
             "model": "gemini-embedding-2",
             "dimensions": 3072,
+            "dpi": 300,
+            "image_format": "png",
+            "retrieval_task": "search result",
+            "query_template_version": "gemini-embedding-2-retrieval-v1",
+            "document_template_version": "gemini-embedding-2-retrieval-v1",
         }
         assert metadata["provider"] == "google-genai"
         assert metadata["dimensions"] == 3072
+        assert metadata["retrieval_task"] == "search result"

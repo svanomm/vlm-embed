@@ -6,6 +6,7 @@ import argparse
 import os
 from unittest.mock import patch
 
+import pytest
 
 from search_anything.cli import (
     _build_parser,
@@ -28,7 +29,9 @@ from search_anything.contract import (
     DEFAULT_MAX_RETRIES,
     DEFAULT_MAX_WORKERS,
     DEFAULT_MODEL,
+    DEFAULT_RETRIEVAL_TASK,
 )
+from search_anything.store import build_store_metadata, load_store_metadata
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -45,6 +48,7 @@ def _ns(**kwargs) -> argparse.Namespace:
         "dpi": None,
         "image_format": None,
         "dimensions": None,
+        "retrieval_task": DEFAULT_RETRIEVAL_TASK,
         "max_workers": None,
         "max_retries": None,
         "yes": False,
@@ -52,6 +56,18 @@ def _ns(**kwargs) -> argparse.Namespace:
     }
     defaults.update(kwargs)
     return argparse.Namespace(**defaults)
+
+
+def _store_metadata(**overrides):
+    base = {
+        "model": DEFAULT_MODEL,
+        "dimensions": DEFAULT_DIMENSIONS,
+        "dpi": DEFAULT_DPI,
+        "image_format": DEFAULT_IMAGE_FORMAT,
+        "retrieval_task": DEFAULT_RETRIEVAL_TASK,
+    }
+    base.update(overrides)
+    return build_store_metadata(**base)
 
 
 # ---------------------------------------------------------------------------
@@ -125,16 +141,42 @@ class TestBuildParser:
         assert args.docs_dir == "my_docs"
         assert args.embed_dir == "my_emb"
 
+    def test_init_profile_defaults(self):
+        args = self.parser.parse_args(["init"])
+        assert args.model is None
+        assert args.dpi is None
+        assert args.image_format is None
+        assert args.dimensions is None
+        assert args.retrieval_task == DEFAULT_RETRIEVAL_TASK
+
+    def test_init_accepts_profile_flags(self):
+        args = self.parser.parse_args(
+            [
+                "init",
+                "--model",
+                "mymodel",
+                "--dpi",
+                "150",
+                "--format",
+                "jpeg",
+                "--dimensions",
+                "512",
+                "--retrieval-task",
+                "question answering",
+            ]
+        )
+        assert args.model == "mymodel"
+        assert args.dpi == 150
+        assert args.image_format == "jpeg"
+        assert args.dimensions == 512
+        assert args.retrieval_task == "question answering"
+
     # embed — defaults
     def test_embed_defaults(self):
         args = self.parser.parse_args(["embed"])
         assert args.docs_dir == str(DEFAULT_DOCS_DIR)
         assert args.embed_dir == str(DEFAULT_EMBED_DIR)
         assert args.api_key is None
-        assert args.model is None
-        assert args.dpi is None
-        assert args.image_format is None
-        assert args.dimensions is None
         assert args.max_workers is None
         assert args.max_retries is None
 
@@ -144,14 +186,6 @@ class TestBuildParser:
                 "embed",
                 "--api-key",
                 "key123",
-                "--model",
-                "mymodel",
-                "--dpi",
-                "150",
-                "--format",
-                "jpeg",
-                "--dimensions",
-                "512",
                 "--max-workers",
                 "2",
                 "--max-retries",
@@ -160,17 +194,9 @@ class TestBuildParser:
             ]
         )
         assert args.api_key == "key123"
-        assert args.model == "mymodel"
-        assert args.dpi == 150
-        assert args.image_format == "jpeg"
-        assert args.dimensions == 512
         assert args.max_workers == 2
         assert args.max_retries == 1
         assert args.yes is True
-
-    def test_embed_dpi_is_int(self):
-        args = self.parser.parse_args(["embed", "--dpi", "300"])
-        assert isinstance(args.dpi, int)
 
     # search
     def test_search_port_default(self):
@@ -220,6 +246,11 @@ class TestCmdInit:
         args = argparse.Namespace(
             docs_dir=str(tmp_path / "docs"),
             embed_dir=str(tmp_path / "embeddings"),
+            model=None,
+            dpi=None,
+            image_format=None,
+            dimensions=None,
+            retrieval_task=DEFAULT_RETRIEVAL_TASK,
         )
         result = cmd_init(args)
         assert result == 0
@@ -227,11 +258,19 @@ class TestCmdInit:
         assert (tmp_path / "embeddings").is_dir()
         assert (tmp_path / "embeddings" / "images").is_dir()
         assert (tmp_path / "embeddings" / "db").is_dir()
+        metadata = load_store_metadata(tmp_path / "embeddings")
+        assert metadata is not None
+        assert metadata["retrieval_task"] == DEFAULT_RETRIEVAL_TASK
 
     def test_returns_zero(self, tmp_path):
         args = argparse.Namespace(
             docs_dir=str(tmp_path / "docs"),
             embed_dir=str(tmp_path / "embeddings"),
+            model=None,
+            dpi=None,
+            image_format=None,
+            dimensions=None,
+            retrieval_task=DEFAULT_RETRIEVAL_TASK,
         )
         assert cmd_init(args) == 0
 
@@ -239,6 +278,11 @@ class TestCmdInit:
         args = argparse.Namespace(
             docs_dir=str(tmp_path / "docs"),
             embed_dir=str(tmp_path / "embeddings"),
+            model=None,
+            dpi=None,
+            image_format=None,
+            dimensions=None,
+            retrieval_task=DEFAULT_RETRIEVAL_TASK,
         )
         cmd_init(args)
         # Second call must not raise.
@@ -250,10 +294,59 @@ class TestCmdInit:
         args = argparse.Namespace(
             docs_dir=str(custom_docs),
             embed_dir=str(custom_embed),
+            model=None,
+            dpi=None,
+            image_format=None,
+            dimensions=None,
+            retrieval_task=DEFAULT_RETRIEVAL_TASK,
         )
         cmd_init(args)
         assert custom_docs.is_dir()
         assert custom_embed.is_dir()
+
+    def test_writes_custom_store_profile(self, tmp_path):
+        args = argparse.Namespace(
+            docs_dir=str(tmp_path / "docs"),
+            embed_dir=str(tmp_path / "embeddings"),
+            model="custom-model",
+            dpi=150,
+            image_format="jpeg",
+            dimensions=512,
+            retrieval_task="question answering",
+        )
+        cmd_init(args)
+        metadata = load_store_metadata(tmp_path / "embeddings")
+        assert metadata == _store_metadata(
+            model="custom-model",
+            dpi=150,
+            image_format="jpeg",
+            dimensions=512,
+            retrieval_task="question answering",
+        )
+
+    def test_raises_on_profile_mismatch(self, tmp_path):
+        first = argparse.Namespace(
+            docs_dir=str(tmp_path / "docs"),
+            embed_dir=str(tmp_path / "embeddings"),
+            model="model-a",
+            dpi=300,
+            image_format="png",
+            dimensions=3072,
+            retrieval_task="search result",
+        )
+        second = argparse.Namespace(
+            docs_dir=str(tmp_path / "docs"),
+            embed_dir=str(tmp_path / "embeddings"),
+            model="model-b",
+            dpi=300,
+            image_format="png",
+            dimensions=3072,
+            retrieval_task="search result",
+        )
+        cmd_init(first)
+        with patch("dotenv.load_dotenv"):
+            with pytest.raises(RuntimeError, match="Store metadata mismatch"):
+                cmd_init(second)
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +359,7 @@ class TestCmdEmbed:
 
     _PATCH = "search_anything.embed.embed_all_pdfs"
     _EST_PATCH = "search_anything.cli._estimate_pending_embedding_cost"
+    _META_PATCH = "search_anything.store.require_store_metadata"
 
     _ESTIMATE_RETURN = {
         "per_file": {"a.pdf": 3},
@@ -281,15 +375,17 @@ class TestCmdEmbed:
         env: dict | None = None,
         estimate_return: dict | None = None,
         prompt_response: str = "y",
+        metadata: dict | None = None,
     ):
         env = env or {}
         estimate_return = estimate_return or self._ESTIMATE_RETURN
         with patch(self._EST_PATCH, return_value=estimate_return):
             with patch(self._PATCH, return_value=[]) as mock_fn:
-                with patch.dict(os.environ, env, clear=False):
-                    with patch("dotenv.load_dotenv"):
-                        with patch("builtins.input", return_value=prompt_response):
-                            result = cmd_embed(args)
+                with patch(self._META_PATCH, return_value=metadata or _store_metadata()):
+                    with patch.dict(os.environ, env, clear=False):
+                        with patch("dotenv.load_dotenv"):
+                            with patch("builtins.input", return_value=prompt_response):
+                                result = cmd_embed(args)
         return result, mock_fn
 
     def test_returns_zero(self, tmp_path):
@@ -315,82 +411,17 @@ class TestCmdEmbed:
         _, kwargs = mock_fn.call_args
         assert kwargs["api_key"] is None
 
-    def test_cli_model_wins_over_env(self, monkeypatch):
-        monkeypatch.setenv("SEARCH_ANYTHING_MODEL", "env-model")
-        args = _ns(model="cli-model")
-        _, mock_fn = self._run(args, env={"SEARCH_ANYTHING_MODEL": "env-model"})
-        _, kwargs = mock_fn.call_args
-        assert kwargs["model"] == "cli-model"
-
-    def test_env_model_used_when_no_cli_arg(self):
-        args = _ns(model=None)
-        _, mock_fn = self._run(args, env={"SEARCH_ANYTHING_MODEL": "env-model"})
-        _, kwargs = mock_fn.call_args
-        assert kwargs["model"] == "env-model"
-
-    def test_default_model_when_neither_set(self):
-        args = _ns(model=None)
-        env = {k: "" for k in ["SEARCH_ANYTHING_MODEL"]}
-        _, mock_fn = self._run(args, env=env)
-        _, kwargs = mock_fn.call_args
-        assert kwargs["model"] == DEFAULT_MODEL
-
-    def test_cli_dpi_wins_over_env(self):
-        args = _ns(dpi=150)
-        _, mock_fn = self._run(args, env={"SEARCH_ANYTHING_DPI": "300"})
-        _, kwargs = mock_fn.call_args
+    def test_store_dpi_used_for_estimate(self):
+        args = _ns()
+        metadata = _store_metadata(dpi=150)
+        with patch(self._EST_PATCH, return_value=self._ESTIMATE_RETURN) as mock_est:
+            with patch(self._PATCH, return_value=[]):
+                with patch(self._META_PATCH, return_value=metadata):
+                    with patch("dotenv.load_dotenv"):
+                        with patch("builtins.input", return_value="y"):
+                            cmd_embed(args)
+        _, kwargs = mock_est.call_args
         assert kwargs["dpi"] == 150
-
-    def test_env_dpi_used_when_no_cli_arg(self):
-        args = _ns(dpi=None)
-        _, mock_fn = self._run(args, env={"SEARCH_ANYTHING_DPI": "100"})
-        _, kwargs = mock_fn.call_args
-        assert kwargs["dpi"] == 100
-
-    def test_default_dpi_when_neither_set(self):
-        args = _ns(dpi=None)
-        env = {"SEARCH_ANYTHING_DPI": ""}
-        _, mock_fn = self._run(args, env=env)
-        _, kwargs = mock_fn.call_args
-        assert kwargs["dpi"] == DEFAULT_DPI
-
-    def test_cli_image_format_wins(self):
-        args = _ns(image_format="jpeg")
-        _, mock_fn = self._run(args, env={"SEARCH_ANYTHING_IMAGE_FORMAT": "png"})
-        _, kwargs = mock_fn.call_args
-        assert kwargs["image_format"] == "jpeg"
-
-    def test_env_image_format_used(self):
-        args = _ns(image_format=None)
-        _, mock_fn = self._run(args, env={"SEARCH_ANYTHING_IMAGE_FORMAT": "jpeg"})
-        _, kwargs = mock_fn.call_args
-        assert kwargs["image_format"] == "jpeg"
-
-    def test_default_image_format_fallback(self):
-        args = _ns(image_format=None)
-        env = {"SEARCH_ANYTHING_IMAGE_FORMAT": ""}
-        _, mock_fn = self._run(args, env=env)
-        _, kwargs = mock_fn.call_args
-        assert kwargs["image_format"] == DEFAULT_IMAGE_FORMAT
-
-    def test_cli_dimensions_wins(self):
-        args = _ns(dimensions=512)
-        _, mock_fn = self._run(args, env={"SEARCH_ANYTHING_DIMENSIONS": "1024"})
-        _, kwargs = mock_fn.call_args
-        assert kwargs["dimensions"] == 512
-
-    def test_env_dimensions_used(self):
-        args = _ns(dimensions=None)
-        _, mock_fn = self._run(args, env={"SEARCH_ANYTHING_DIMENSIONS": "768"})
-        _, kwargs = mock_fn.call_args
-        assert kwargs["dimensions"] == 768
-
-    def test_default_dimensions_fallback(self):
-        args = _ns(dimensions=None)
-        env = {"SEARCH_ANYTHING_DIMENSIONS": ""}
-        _, mock_fn = self._run(args, env=env)
-        _, kwargs = mock_fn.call_args
-        assert kwargs["dimensions"] == DEFAULT_DIMENSIONS
 
     def test_cli_max_workers_wins(self):
         args = _ns(max_workers=2)
@@ -450,9 +481,10 @@ class TestCmdEmbed:
         args = _ns(yes=True)
         with patch(self._EST_PATCH, return_value=self._ESTIMATE_RETURN):
             with patch(self._PATCH, return_value=[]) as mock_fn:
-                with patch("dotenv.load_dotenv"):
-                    with patch("builtins.input") as mock_input:
-                        rc = cmd_embed(args)
+                with patch(self._META_PATCH, return_value=_store_metadata()):
+                    with patch("dotenv.load_dotenv"):
+                        with patch("builtins.input") as mock_input:
+                            rc = cmd_embed(args)
         assert rc == 0
         mock_input.assert_not_called()
         mock_fn.assert_called_once()
@@ -469,6 +501,15 @@ class TestCmdEmbed:
         rc, mock_fn = self._run(args, estimate_return=estimate_return)
         assert rc == 0
         mock_fn.assert_called_once()
+
+    def test_missing_store_metadata_fails_fast(self):
+        args = _ns()
+        with patch(self._META_PATCH, side_effect=RuntimeError("Run 'search init'")):
+            with patch(self._EST_PATCH, return_value=self._ESTIMATE_RETURN):
+                with patch(self._PATCH, return_value=[]):
+                    with patch("dotenv.load_dotenv"):
+                        with pytest.raises(RuntimeError, match="Run 'search init'"):
+                            cmd_embed(args)
 
 
 # ---------------------------------------------------------------------------
@@ -520,44 +561,6 @@ class TestCmdSearch:
         _, mock_fn = self._run(args)
         _, kwargs = mock_fn.call_args
         assert kwargs["api_key"] == ""
-
-    def test_cli_model_wins_over_env(self):
-        args = self._search_ns(model="cli-model")
-        _, mock_fn = self._run(args, env={"SEARCH_ANYTHING_MODEL": "env-model"})
-        _, kwargs = mock_fn.call_args
-        assert kwargs["model"] == "cli-model"
-
-    def test_env_model_used_when_no_cli_arg(self):
-        args = self._search_ns(model=None)
-        _, mock_fn = self._run(args, env={"SEARCH_ANYTHING_MODEL": "env-model"})
-        _, kwargs = mock_fn.call_args
-        assert kwargs["model"] == "env-model"
-
-    def test_default_model_when_neither_set(self):
-        args = self._search_ns(model=None)
-        env = {"SEARCH_ANYTHING_MODEL": ""}
-        _, mock_fn = self._run(args, env=env)
-        _, kwargs = mock_fn.call_args
-        assert kwargs["model"] == DEFAULT_MODEL
-
-    def test_cli_dimensions_wins(self):
-        args = self._search_ns(dimensions=512)
-        _, mock_fn = self._run(args, env={"SEARCH_ANYTHING_DIMENSIONS": "1024"})
-        _, kwargs = mock_fn.call_args
-        assert kwargs["dimensions"] == 512
-
-    def test_env_dimensions_used(self):
-        args = self._search_ns(dimensions=None)
-        _, mock_fn = self._run(args, env={"SEARCH_ANYTHING_DIMENSIONS": "768"})
-        _, kwargs = mock_fn.call_args
-        assert kwargs["dimensions"] == 768
-
-    def test_default_dimensions_fallback(self):
-        args = self._search_ns(dimensions=None)
-        env = {"SEARCH_ANYTHING_DIMENSIONS": ""}
-        _, mock_fn = self._run(args, env=env)
-        _, kwargs = mock_fn.call_args
-        assert kwargs["dimensions"] == DEFAULT_DIMENSIONS
 
     def test_port_forwarded(self):
         args = self._search_ns(port=8765)
@@ -773,9 +776,9 @@ class TestMain:
 
     def test_embed_passes_parsed_flags(self):
         with patch("search_anything.cli.cmd_embed", return_value=0) as mock_cmd:
-            main(["embed", "--dpi", "150", "--api-key", "k"])
+            main(["embed", "--max-workers", "2", "--api-key", "k"])
         args = mock_cmd.call_args[0][0]
-        assert args.dpi == 150
+        assert args.max_workers == 2
         assert args.api_key == "k"
 
     def test_search_passes_port(self):

@@ -11,6 +11,13 @@ from pathlib import Path
 import chromadb
 
 from search_anything.contract import (
+    DEFAULT_DIMENSIONS,
+    DEFAULT_DOCUMENT_TEMPLATE_VERSION,
+    DEFAULT_DPI,
+    DEFAULT_IMAGE_FORMAT,
+    DEFAULT_MODEL,
+    DEFAULT_QUERY_TEMPLATE_VERSION,
+    DEFAULT_RETRIEVAL_TASK,
     EMBEDDING_PROVIDER,
     STORE_SCHEMA_VERSION,
     StoreMetadata,
@@ -44,21 +51,20 @@ def normalize_query(query: str) -> str:
     return query.lower().translate(table)
 
 
-def _query_cache_key(normalized: str, model: str, dimensions: int) -> str:
-    """Return a stable SHA-256 hex key for a normalized query + settings pair.
+def _query_cache_key(normalized: str, profile_hash: str) -> str:
+    """Return a stable SHA-256 hex key for a normalized query + profile hash.
 
     Using a hash keeps the JSON file tidy regardless of query length.
 
     Args:
         normalized: Output of :func:`normalize_query`.
-        model: Embedding model identifier.
-        dimensions: Embedding dimensionality.
+        profile_hash: Stable hash derived from the persisted store profile.
 
     Returns:
         64-character lowercase hex string.
     """
     # Null-byte separators prevent cross-field collisions
-    payload = f"{normalized}\x00{model}\x00{dimensions}"
+    payload = f"{normalized}\x00{profile_hash}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -67,14 +73,61 @@ def _store_meta_path(embed_dir: Path) -> Path:
     return embed_dir / _STORE_META_FILE
 
 
-def _expected_store_metadata(model: str, dimensions: int) -> StoreMetadata:
-    """Build the expected store metadata for the current runtime settings."""
+def build_store_metadata(
+    *,
+    model: str = DEFAULT_MODEL,
+    dimensions: int = DEFAULT_DIMENSIONS,
+    dpi: int = DEFAULT_DPI,
+    image_format: str = DEFAULT_IMAGE_FORMAT,
+    retrieval_task: str = DEFAULT_RETRIEVAL_TASK,
+    query_template_version: str = DEFAULT_QUERY_TEMPLATE_VERSION,
+    document_template_version: str = DEFAULT_DOCUMENT_TEMPLATE_VERSION,
+) -> StoreMetadata:
+    """Build the persisted embedding-store profile."""
     return {
         "provider": EMBEDDING_PROVIDER,
         "schema_version": STORE_SCHEMA_VERSION,
         "model": model,
         "dimensions": dimensions,
+        "dpi": dpi,
+        "image_format": image_format,
+        "retrieval_task": retrieval_task,
+        "query_template_version": query_template_version,
+        "document_template_version": document_template_version,
     }
+
+
+def compute_store_profile_hash(metadata: StoreMetadata) -> str:
+    """Return a stable SHA-256 hex digest for the full persisted profile."""
+    serialized = json.dumps(
+        metadata,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _legacy_profile_hash(model: str, dimensions: int) -> str:
+    """Return the legacy cache discriminator used before store-scoped profiles."""
+    payload = f"legacy\x00{model}\x00{dimensions}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _resolve_profile_hash(
+    *,
+    profile_hash: str | None,
+    model: str | None,
+    dimensions: int | None,
+) -> str:
+    """Resolve the cache discriminator, preferring the full store profile hash."""
+    if profile_hash is not None:
+        return profile_hash
+    if model is None or dimensions is None:
+        raise TypeError(
+            "Either profile_hash or both model and dimensions must be provided."
+        )
+    return _legacy_profile_hash(model, dimensions)
 
 
 def load_store_metadata(embed_dir: Path) -> StoreMetadata | None:
@@ -91,7 +144,17 @@ def load_store_metadata(embed_dir: Path) -> StoreMetadata | None:
     if not isinstance(raw, dict):
         raise RuntimeError(f"Invalid store metadata format in: {path}")
 
-    required = {"provider", "schema_version", "model", "dimensions"}
+    required = {
+        "provider",
+        "schema_version",
+        "model",
+        "dimensions",
+        "dpi",
+        "image_format",
+        "retrieval_task",
+        "query_template_version",
+        "document_template_version",
+    }
     missing = required.difference(raw)
     if missing:
         missing_str = ", ".join(sorted(missing))
@@ -103,12 +166,32 @@ def load_store_metadata(embed_dir: Path) -> StoreMetadata | None:
     if not isinstance(dimensions, int):
         raise RuntimeError(f"Store metadata dimensions must be int in: {path}")
 
+    dpi = raw["dpi"]
+    if not isinstance(dpi, int):
+        raise RuntimeError(f"Store metadata dpi must be int in: {path}")
+
     return {
         "provider": str(raw["provider"]),
         "schema_version": str(raw["schema_version"]),
         "model": str(raw["model"]),
         "dimensions": dimensions,
+        "dpi": dpi,
+        "image_format": str(raw["image_format"]),
+        "retrieval_task": str(raw["retrieval_task"]),
+        "query_template_version": str(raw["query_template_version"]),
+        "document_template_version": str(raw["document_template_version"]),
     }
+
+
+def require_store_metadata(embed_dir: Path) -> StoreMetadata:
+    """Load store metadata and fail fast when the store has not been initialized."""
+    metadata = load_store_metadata(embed_dir)
+    if metadata is None:
+        raise RuntimeError(
+            "Store metadata not found. Run 'search init' for this embeddings directory "
+            f"first: {embed_dir}"
+        )
+    return metadata
 
 
 def save_store_metadata(embed_dir: Path, metadata: StoreMetadata) -> None:
@@ -123,43 +206,51 @@ def save_store_metadata(embed_dir: Path, metadata: StoreMetadata) -> None:
 def ensure_store_compatibility(
     embed_dir: Path,
     *,
-    model: str,
-    dimensions: int,
+    model: str = DEFAULT_MODEL,
+    dimensions: int = DEFAULT_DIMENSIONS,
+    dpi: int = DEFAULT_DPI,
+    image_format: str = DEFAULT_IMAGE_FORMAT,
+    retrieval_task: str = DEFAULT_RETRIEVAL_TASK,
+    query_template_version: str = DEFAULT_QUERY_TEMPLATE_VERSION,
+    document_template_version: str = DEFAULT_DOCUMENT_TEMPLATE_VERSION,
+    initialize_if_missing: bool = True,
 ) -> StoreMetadata:
-    """Validate store metadata and fail fast on incompatible schema/provider.
+    """Validate store metadata and fail fast on incompatible embedding settings.
 
     If metadata is missing, this initializes it with the current expected values.
     """
-    expected = _expected_store_metadata(model=model, dimensions=dimensions)
+    expected = build_store_metadata(
+        model=model,
+        dimensions=dimensions,
+        dpi=dpi,
+        image_format=image_format,
+        retrieval_task=retrieval_task,
+        query_template_version=query_template_version,
+        document_template_version=document_template_version,
+    )
     existing = load_store_metadata(embed_dir)
 
     if existing is None:
+        if not initialize_if_missing:
+            raise RuntimeError(
+                "Store metadata not found. Run 'search init' for this embeddings "
+                f"directory first: {embed_dir}"
+            )
         save_store_metadata(embed_dir, expected)
         return expected
 
     mismatches: list[str] = []
-    for key in ("provider", "schema_version", "dimensions"):
-        if existing[key] != expected[key]:
-            mismatches.append(
-                f"{key}: expected {expected[key]!r}, found {existing[key]!r}"
-            )
+    for key, value in expected.items():
+        if existing[key] != value:
+            mismatches.append(f"{key}: expected {value!r}, found {existing[key]!r}")
 
     if mismatches:
         details = "; ".join(mismatches)
         raise RuntimeError(
             "Store metadata mismatch detected. "
-            f"{details}. Delete '{embed_dir}' and re-run 'search embed' to rebuild."
+            f"{details}. Use a new embed_dir or run 'search reset-store' and "
+            "'search init' to rebuild with a new profile."
         )
-
-    if existing["model"] != model:
-        updated: StoreMetadata = {
-            "provider": existing["provider"],
-            "schema_version": existing["schema_version"],
-            "model": model,
-            "dimensions": existing["dimensions"],
-        }
-        save_store_metadata(embed_dir, updated)
-        return updated
 
     return existing
 
@@ -198,9 +289,10 @@ def save_query_cache(embed_dir: Path, cache: dict[str, list[float]]) -> None:
 def get_cached_embedding(
     embed_dir: Path,
     query: str,
-    model: str,
-    dimensions: int,
+    model: str | None = None,
+    dimensions: int | None = None,
     *,
+    profile_hash: str | None = None,
     cache: dict[str, list[float]] | None = None,
 ) -> list[float] | None:
     """Return the cached embedding for *query*, or ``None`` on a cache miss.
@@ -209,8 +301,12 @@ def get_cached_embedding(
         embed_dir: Root embeddings directory (used to load the cache when
             *cache* is ``None``).
         query: Raw query string.
-        model: Embedding model identifier.
-        dimensions: Embedding dimensionality.
+        model: Legacy embedding model identifier used only when *profile_hash*
+            is not provided.
+        dimensions: Legacy embedding dimensionality used only when
+            *profile_hash* is not provided.
+        profile_hash: Preferred cache discriminator derived from the full
+            persisted store profile.
         cache: Optional pre-loaded cache dict.  Avoids a redundant file read
             when the caller already holds the cache.
 
@@ -219,17 +315,23 @@ def get_cached_embedding(
     """
     if cache is None:
         cache = load_query_cache(embed_dir)
-    key = _query_cache_key(normalize_query(query), model, dimensions)
+    resolved_profile_hash = _resolve_profile_hash(
+        profile_hash=profile_hash,
+        model=model,
+        dimensions=dimensions,
+    )
+    key = _query_cache_key(normalize_query(query), resolved_profile_hash)
     return cache.get(key)
 
 
 def set_cached_embedding(
     embed_dir: Path,
     query: str,
-    model: str,
-    dimensions: int,
-    embedding: list[float],
+    model: str | None = None,
+    dimensions: int | None = None,
+    embedding: list[float] | None = None,
     *,
+    profile_hash: str | None = None,
     cache: dict[str, list[float]] | None = None,
 ) -> dict[str, list[float]]:
     """Store *embedding* in the cache and persist it, then return the updated cache.
@@ -237,18 +339,29 @@ def set_cached_embedding(
     Args:
         embed_dir: Root embeddings directory.
         query: Raw query string.
-        model: Embedding model identifier.
-        dimensions: Embedding dimensionality.
+        model: Legacy embedding model identifier used only when *profile_hash*
+            is not provided.
+        dimensions: Legacy embedding dimensionality used only when
+            *profile_hash* is not provided.
         embedding: Embedding vector to cache.
+        profile_hash: Preferred cache discriminator derived from the full
+            persisted store profile.
         cache: Optional pre-loaded cache dict.  Avoids a redundant file read
             when the caller already holds the cache.
 
     Returns:
         The updated cache dict (mutated in-place when *cache* is provided).
     """
+    if embedding is None:
+        raise TypeError("embedding must be provided")
     if cache is None:
         cache = load_query_cache(embed_dir)
-    key = _query_cache_key(normalize_query(query), model, dimensions)
+    resolved_profile_hash = _resolve_profile_hash(
+        profile_hash=profile_hash,
+        model=model,
+        dimensions=dimensions,
+    )
+    key = _query_cache_key(normalize_query(query), resolved_profile_hash)
     cache[key] = embedding
     save_query_cache(embed_dir, cache)
     return cache
