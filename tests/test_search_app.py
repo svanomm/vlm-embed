@@ -48,7 +48,49 @@ def _make_result(
 def _mock_collection(count: int = 10) -> MagicMock:
     col = MagicMock()
     col.count.return_value = count
+    col.get.return_value = {"metadatas": []}
     return col
+
+
+# ---------------------------------------------------------------------------
+# Intro + database summary helpers
+# ---------------------------------------------------------------------------
+
+
+class TestSearchUiText:
+    def test_intro_mentions_multimodal_search(self):
+        from search_anything.search_app import _build_intro_markdown
+
+        intro = _build_intro_markdown()
+        assert "search-anything" in intro
+        assert "PDFs, text files, images, audio, and video" in intro
+
+    def test_database_summary_reports_file_breakdown_and_chunks(self):
+        from search_anything.search_app import _build_database_summary
+
+        collection = _mock_collection(count=7)
+        collection.get.return_value = {
+            "metadatas": [
+                _make_metadata(page_number=1, doc_path="docs/report.pdf"),
+                _make_metadata(page_number=2, doc_path="docs/report.pdf"),
+                _make_metadata(page_number=1, doc_path="docs/notes.md"),
+                _make_metadata(page_number=1, doc_path="docs/photo.jpg"),
+                _make_metadata(page_number=1, doc_path="docs/interview.wav"),
+                _make_metadata(page_number=1, doc_path="docs/demo.mp4"),
+                _make_metadata(page_number=1, doc_path="docs/data.bin"),
+            ]
+        }
+
+        summary = _build_database_summary(collection)
+
+        assert "- Indexed files: 6" in summary
+        assert "- Indexed chunks: 7" in summary
+        assert "- PDFs: 1" in summary
+        assert "- Text files: 1" in summary
+        assert "- Images: 1" in summary
+        assert "- Audio files: 1" in summary
+        assert "- Video files: 1" in summary
+        assert "- Other files: 1" in summary
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +255,7 @@ class TestBuildSearchApp:
             dimensions=8,
         )
         assert isinstance(demo, gr.Blocks)
+        assert demo.title == "search-anything — Multimodal Semantic Search"
 
     @patch("search_anything.search_app.get_collection")
     def test_collection_opened_with_correct_embed_dir(self, mock_get_col, tmp_path):

@@ -6,6 +6,7 @@ Launch with :func:`launch_search_app`.  Called from ``cli.py`` in Phase 6.
 from __future__ import annotations
 
 import os
+from collections import Counter
 from pathlib import Path
 
 import dotenv
@@ -140,6 +141,56 @@ def _build_gallery_items(results: list[dict]) -> list[tuple]:
     return items
 
 
+def _build_intro_markdown() -> str:
+    """Return the main heading and description for the search UI."""
+    return (
+        "# search-anything\n"
+        "Enter a text query to search across indexed PDFs, text files, "
+        "images, audio, and video."
+    )
+
+
+def _build_database_summary(collection) -> str:
+    """Return a markdown summary of indexed files and stored chunks."""
+    chunk_count = collection.count()
+    raw_metadatas = collection.get(include=["metadatas"]).get("metadatas") or []
+
+    file_counts: Counter[str] = Counter()
+    seen_files: dict[str, set[str]] = {
+        "pdf": set(),
+        "text": set(),
+        "image": set(),
+        "audio": set(),
+        "video": set(),
+        "unknown": set(),
+    }
+
+    for metadata in raw_metadatas:
+        if not metadata:
+            continue
+        modality = _detect_modality(metadata)
+        file_key = str(metadata.get("doc_path") or metadata.get("doc_hash") or "")
+        if not file_key or file_key in seen_files[modality]:
+            continue
+        seen_files[modality].add(file_key)
+        file_counts[modality] += 1
+
+    total_files = sum(file_counts.values())
+    return "\n".join(
+        [
+            "## Database Summary",
+            f"- Indexed files: {total_files}",
+            f"- Indexed chunks: {chunk_count}",
+            f"- PDFs: {file_counts['pdf']}",
+            f"- Text files: {file_counts['text']}",
+            f"- Images: {file_counts['image']}",
+            f"- Audio files: {file_counts['audio']}",
+            f"- Video files: {file_counts['video']}",
+            f"- Other files: {file_counts['unknown']}",
+        ]
+    )
+
+
 # ---------------------------------------------------------------------------
 # Search callback factory (testable independently of Gradio)
 # ---------------------------------------------------------------------------
@@ -240,11 +291,11 @@ def build_search_app(
         dimensions=dimensions,
         embed_dir=embed_dir,
     )
+    database_summary = _build_database_summary(collection)
 
-    with gr.Blocks(title="search_anything — PDF Semantic Search") as demo:
-        gr.Markdown(
-            "# PDF Semantic Search\nEnter a text query to find the most relevant PDF pages."
-        )
+    with gr.Blocks(title="search-anything — Multimodal Semantic Search") as demo:
+        gr.Markdown(_build_intro_markdown())
+        gr.Markdown(database_summary)
 
         with gr.Row(equal_height=True):
             with gr.Column(scale=1, min_width=320):
