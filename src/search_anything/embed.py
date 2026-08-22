@@ -792,9 +792,12 @@ def embed_all_pdfs(
                 last_exc = exc
                 if attempt < max_retries - 1:
                     continue
+        error_detail = (
+            f": {type(last_exc).__name__}: {last_exc}" if last_exc is not None else ""
+        )
         raise RuntimeError(
             f"Task '{task.page_id}' from '{task.source_path.name}' failed after "
-            f"{max_retries} attempt(s)"
+            f"{max_retries} attempt(s){error_detail}"
         ) from last_exc
 
     results: list[EmbedResult] = []

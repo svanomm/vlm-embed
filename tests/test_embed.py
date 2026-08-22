@@ -19,6 +19,7 @@ from search_anything.embed import (
     _PDF_SUFFIXES,
     _TEXT_SUFFIXES,
     _VIDEO_MIME_BY_SUFFIX,
+    _build_genai_client,
     _build_pending_embed_tasks,
     compute_doc_hash,
     compute_settings_hash,
@@ -27,6 +28,7 @@ from search_anything.embed import (
     embed_text_query,
     render_page_image,
 )
+from search_anything.contract import ENV_USE_ENTERPRISE
 from search_anything.store import (
     build_store_metadata,
     compute_store_profile_hash,
@@ -453,6 +455,21 @@ class TestEmbedTextQuery:
         mock_client.models.embed_content.side_effect = RuntimeError("401")
         with pytest.raises(RuntimeError):
             embed_text_query("q", model="m", api_key="k", dimensions=3)
+
+
+# ---------------------------------------------------------------------------
+# _build_genai_client
+# ---------------------------------------------------------------------------
+
+
+class TestBuildGenaiClient:
+    @patch("search_anything.embed.genai.Client")
+    def test_does_not_force_enterprise_mode_by_default(self, mock_client_ctor):
+        with patch.dict(os.environ, {}, clear=True):
+            _build_genai_client("key")
+            assert ENV_USE_ENTERPRISE not in os.environ
+
+        mock_client_ctor.assert_called_once_with(api_key="key")
 
 
 # ---------------------------------------------------------------------------

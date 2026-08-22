@@ -65,7 +65,7 @@ class TestDefaults:
         assert DEFAULT_MAX_RETRIES == 3
 
     def test_use_enterprise_default(self):
-        assert DEFAULT_USE_ENTERPRISE is True
+        assert DEFAULT_USE_ENTERPRISE is False
 
     def test_retrieval_task_default(self):
         assert DEFAULT_RETRIEVAL_TASK == "search result"

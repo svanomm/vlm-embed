@@ -23,7 +23,7 @@ Recursive ingestion scans `docs/` and embeds supported file types:
 - PDF page image format: `png`
 - Workers: `4`
 - Retries per embedding task: `3`
-- Enterprise mode env default: `GOOGLE_GENAI_USE_ENTERPRISE=True`
+- Enterprise mode env default: disabled unless `GOOGLE_GENAI_USE_ENTERPRISE=True` is set
 
 ## Install
 
@@ -62,6 +62,8 @@ Config resolution order is:
 2. Environment variables
 3. `.env`
 4. Hard-coded defaults
+
+Use `GOOGLE_GENAI_USE_ENTERPRISE=True` only when you intend to route requests through the Google enterprise/Vertex backend. For a normal Gemini API key, leave it unset.
 
 ## Quick Start
 
