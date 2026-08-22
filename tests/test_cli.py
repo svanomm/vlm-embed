@@ -30,6 +30,7 @@ from search_anything.contract import (
     DEFAULT_MAX_WORKERS,
     DEFAULT_MODEL,
     DEFAULT_RETRIEVAL_TASK,
+    DEFAULT_USE_BATCH_API,
 )
 from search_anything.store import build_store_metadata, load_store_metadata
 
@@ -49,6 +50,7 @@ def _ns(**kwargs) -> argparse.Namespace:
         "image_format": None,
         "dimensions": None,
         "retrieval_task": None,
+        "use_batch_api": None,
         "max_workers": None,
         "max_retries": None,
         "yes": False,
@@ -148,6 +150,7 @@ class TestBuildParser:
         assert args.image_format is None
         assert args.dimensions is None
         assert args.retrieval_task is None
+        assert args.use_batch_api is None
 
     def test_init_accepts_profile_flags(self):
         args = self.parser.parse_args(
@@ -163,6 +166,7 @@ class TestBuildParser:
                 "512",
                 "--retrieval-task",
                 "question answering",
+                "--use-batch-api",
             ]
         )
         assert args.model == "mymodel"
@@ -170,6 +174,7 @@ class TestBuildParser:
         assert args.image_format == "jpeg"
         assert args.dimensions == 512
         assert args.retrieval_task == "question answering"
+        assert args.use_batch_api is True
 
     # embed — defaults
     def test_embed_defaults(self):
@@ -261,6 +266,47 @@ class TestCmdInit:
         metadata = load_store_metadata(tmp_path / "embeddings")
         assert metadata is not None
         assert metadata["retrieval_task"] == DEFAULT_RETRIEVAL_TASK
+        assert metadata["use_batch_api"] is DEFAULT_USE_BATCH_API
+
+    def test_batch_api_disabled_by_default(self, tmp_path):
+        args = argparse.Namespace(
+            docs_dir=str(tmp_path / "docs"),
+            embed_dir=str(tmp_path / "embeddings"),
+            model=None,
+            dpi=None,
+            image_format=None,
+            dimensions=None,
+            retrieval_task=DEFAULT_RETRIEVAL_TASK,
+            use_batch_api=None,
+        )
+
+        cmd_init(args)
+
+        metadata = load_store_metadata(tmp_path / "embeddings")
+        assert metadata is not None
+        assert metadata["use_batch_api"] is False
+
+    def test_batch_api_option_enables_store_flag_and_warns(self, tmp_path, capsys):
+        args = argparse.Namespace(
+            docs_dir=str(tmp_path / "docs"),
+            embed_dir=str(tmp_path / "embeddings"),
+            model=None,
+            dpi=None,
+            image_format=None,
+            dimensions=None,
+            retrieval_task=DEFAULT_RETRIEVAL_TASK,
+            use_batch_api=True,
+        )
+
+        rc = cmd_init(args)
+        output = capsys.readouterr().out
+        metadata = load_store_metadata(tmp_path / "embeddings")
+
+        assert rc == 0
+        assert metadata is not None
+        assert metadata["use_batch_api"] is True
+        assert "can take up to 24 hours" in output
+        assert "usually shorter than that" in output
 
     def test_prompts_for_instruction_override_on_new_store(self, tmp_path):
         args = argparse.Namespace(
@@ -271,6 +317,7 @@ class TestCmdInit:
             image_format=None,
             dimensions=None,
             retrieval_task=None,
+            use_batch_api=None,
         )
 
         with patch("search_anything.cli._can_prompt_user", return_value=True):
@@ -304,6 +351,7 @@ class TestCmdInit:
             image_format=None,
             dimensions=None,
             retrieval_task=DEFAULT_RETRIEVAL_TASK,
+            use_batch_api=None,
         )
         assert cmd_init(args) == 0
 
@@ -316,6 +364,7 @@ class TestCmdInit:
             image_format=None,
             dimensions=None,
             retrieval_task=DEFAULT_RETRIEVAL_TASK,
+            use_batch_api=None,
         )
         cmd_init(args)
         # Second call must not raise.
@@ -332,6 +381,7 @@ class TestCmdInit:
             image_format=None,
             dimensions=None,
             retrieval_task=DEFAULT_RETRIEVAL_TASK,
+            use_batch_api=None,
         )
         cmd_init(args)
         assert custom_docs.is_dir()
@@ -346,6 +396,7 @@ class TestCmdInit:
             image_format="jpeg",
             dimensions=512,
             retrieval_task="question answering",
+            use_batch_api=True,
         )
         cmd_init(args)
         metadata = load_store_metadata(tmp_path / "embeddings")
@@ -355,6 +406,7 @@ class TestCmdInit:
             image_format="jpeg",
             dimensions=512,
             retrieval_task="question answering",
+            use_batch_api=True,
         )
 
     def test_reports_existing_database_metadata(self, tmp_path, capsys):
@@ -366,6 +418,7 @@ class TestCmdInit:
             image_format="jpeg",
             dimensions=512,
             retrieval_task="question answering",
+            use_batch_api=True,
         )
         second = argparse.Namespace(
             docs_dir=str(tmp_path / "docs"),
@@ -375,6 +428,7 @@ class TestCmdInit:
             image_format=None,
             dimensions=None,
             retrieval_task=None,
+            use_batch_api=None,
         )
 
         cmd_init(first)
@@ -391,10 +445,12 @@ class TestCmdInit:
             image_format="jpeg",
             dimensions=512,
             retrieval_task="question answering",
+            use_batch_api=True,
         )
         assert "Current database metadata" in output
         assert "custom-model" in output
         assert "question answering" in output
+        assert "document batch API" in output
         assert "profile unchanged" in output
 
     def test_raises_on_profile_mismatch(self, tmp_path):
@@ -406,6 +462,7 @@ class TestCmdInit:
             image_format="png",
             dimensions=3072,
             retrieval_task="search result",
+            use_batch_api=None,
         )
         second = argparse.Namespace(
             docs_dir=str(tmp_path / "docs"),
@@ -415,6 +472,7 @@ class TestCmdInit:
             image_format="png",
             dimensions=3072,
             retrieval_task="search result",
+            use_batch_api=None,
         )
         cmd_init(first)
         with patch("dotenv.load_dotenv"):

@@ -18,6 +18,7 @@ from search_anything.contract import (
     DEFAULT_MODEL,
     DEFAULT_QUERY_TEMPLATE_VERSION,
     DEFAULT_RETRIEVAL_TASK,
+    DEFAULT_USE_BATCH_API,
     EMBEDDING_PROVIDER,
     STORE_SCHEMA_VERSION,
     StoreMetadata,
@@ -80,6 +81,7 @@ def build_store_metadata(
     dpi: int = DEFAULT_DPI,
     image_format: str = DEFAULT_IMAGE_FORMAT,
     retrieval_task: str = DEFAULT_RETRIEVAL_TASK,
+    use_batch_api: bool = DEFAULT_USE_BATCH_API,
     query_template_version: str = DEFAULT_QUERY_TEMPLATE_VERSION,
     document_template_version: str = DEFAULT_DOCUMENT_TEMPLATE_VERSION,
 ) -> StoreMetadata:
@@ -92,6 +94,7 @@ def build_store_metadata(
         "dpi": dpi,
         "image_format": image_format,
         "retrieval_task": retrieval_task,
+        "use_batch_api": use_batch_api,
         "query_template_version": query_template_version,
         "document_template_version": document_template_version,
     }
@@ -170,6 +173,10 @@ def load_store_metadata(embed_dir: Path) -> StoreMetadata | None:
     if not isinstance(dpi, int):
         raise RuntimeError(f"Store metadata dpi must be int in: {path}")
 
+    use_batch_api = raw.get("use_batch_api", DEFAULT_USE_BATCH_API)
+    if not isinstance(use_batch_api, bool):
+        raise RuntimeError(f"Store metadata use_batch_api must be bool in: {path}")
+
     return {
         "provider": str(raw["provider"]),
         "schema_version": str(raw["schema_version"]),
@@ -178,6 +185,7 @@ def load_store_metadata(embed_dir: Path) -> StoreMetadata | None:
         "dpi": dpi,
         "image_format": str(raw["image_format"]),
         "retrieval_task": str(raw["retrieval_task"]),
+        "use_batch_api": use_batch_api,
         "query_template_version": str(raw["query_template_version"]),
         "document_template_version": str(raw["document_template_version"]),
     }
@@ -211,6 +219,7 @@ def ensure_store_compatibility(
     dpi: int = DEFAULT_DPI,
     image_format: str = DEFAULT_IMAGE_FORMAT,
     retrieval_task: str = DEFAULT_RETRIEVAL_TASK,
+    use_batch_api: bool = DEFAULT_USE_BATCH_API,
     query_template_version: str = DEFAULT_QUERY_TEMPLATE_VERSION,
     document_template_version: str = DEFAULT_DOCUMENT_TEMPLATE_VERSION,
     initialize_if_missing: bool = True,
@@ -225,6 +234,7 @@ def ensure_store_compatibility(
         dpi=dpi,
         image_format=image_format,
         retrieval_task=retrieval_task,
+        use_batch_api=use_batch_api,
         query_template_version=query_template_version,
         document_template_version=document_template_version,
     )

@@ -38,6 +38,7 @@ DEFAULT_DIMENSIONS = 3072
 DEFAULT_MAX_WORKERS = 4
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_USE_ENTERPRISE = False
+DEFAULT_USE_BATCH_API = False
 DEFAULT_RETRIEVAL_TASK = "search result"
 DEFAULT_QUERY_TEMPLATE_VERSION = "gemini-embedding-2-retrieval-v1"
 DEFAULT_DOCUMENT_TEMPLATE_VERSION = "gemini-embedding-2-retrieval-v1"
@@ -120,6 +121,7 @@ class StoreMetadata(TypedDict):
     dpi: int
     image_format: str
     retrieval_task: str
+    use_batch_api: bool
     query_template_version: str
     document_template_version: str
 

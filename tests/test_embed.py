@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import fitz
 import pytest
+from google.genai import types as genai_types
 
 from search_anything.embed import (
     _AUDIO_MIME_BY_SUFFIX,
@@ -63,6 +64,59 @@ def _mock_embed_response(embedding: list[float]) -> MagicMock:
     emb.values = embedding
     mock_resp.embeddings = [emb]
     return mock_resp
+
+
+def _mock_batch_embed_response(
+    embedding: list[float] | None = None,
+    *,
+    error: object | None = None,
+) -> MagicMock:
+    """Build a mock inlined batch embedding response."""
+    response = MagicMock()
+    response.error = error
+    response.metadata = None
+    if embedding is None:
+        response.response = None
+        return response
+
+    response.response = MagicMock()
+    response.response.embedding = MagicMock()
+    response.response.embedding.values = embedding
+    return response
+
+
+def _mock_batch_job(
+    responses: list[MagicMock] | None = None,
+    *,
+    state=genai_types.JobState.JOB_STATE_SUCCEEDED,
+    name: str = "batches/test-job",
+    error: object | None = None,
+) -> MagicMock:
+    """Build a mock Gemini batch job."""
+    job = MagicMock()
+    job.name = name
+    job.state = state
+    job.error = error
+    job.dest = MagicMock()
+    job.dest.inlined_embed_content_responses = list(responses or [])
+    return job
+
+
+def _configure_batch_success(
+    mock_client: MagicMock,
+    embeddings: list[list[float]],
+    *,
+    initial_state=genai_types.JobState.JOB_STATE_PENDING,
+    final_state=genai_types.JobState.JOB_STATE_SUCCEEDED,
+) -> None:
+    """Configure a mock client to return one successful embedding batch job."""
+    mock_client.batches.create_embeddings.return_value = _mock_batch_job(
+        state=initial_state,
+    )
+    mock_client.batches.get.return_value = _mock_batch_job(
+        responses=[_mock_batch_embed_response(embedding) for embedding in embeddings],
+        state=final_state,
+    )
 
 
 def _store_metadata(**overrides) -> dict:
@@ -447,6 +501,7 @@ class TestEmbedTextQuery:
         embed_text_query("q", model="m", api_key="k", dimensions=3)
         kwargs = mock_client.models.embed_content.call_args.kwargs
         assert kwargs["model"] == "m"
+        mock_client.batches.create_embeddings.assert_not_called()
 
     @patch("search_anything.embed.genai.Client")
     def test_api_error_propagated(self, mock_client_ctor):
@@ -486,6 +541,10 @@ class TestEmbedAllPdfs:
         mock_store.page_exists.return_value = page_exists_return
         mock_store.upsert_page.return_value = None
         return mock_collection
+
+    def _batch_contents(self, mock_client: MagicMock):
+        src = mock_client.batches.create_embeddings.call_args.kwargs["src"]
+        return src.inlined_requests.contents
 
     # -- validation --
 
@@ -601,6 +660,8 @@ class TestEmbedAllPdfs:
 
         assert len(results) == 2  # 2 pages
         assert mock_upsert.call_count == 2
+        assert mock_client.models.embed_content.call_count == 2
+        mock_client.batches.create_embeddings.assert_not_called()
 
         for r in results:
             assert r["embedding"] == fake_emb
@@ -624,9 +685,7 @@ class TestEmbedAllPdfs:
         mock_exists.return_value = False
         mock_client = MagicMock()
         mock_client_ctor.return_value = mock_client
-        mock_client.models.embed_content.return_value = _mock_embed_response(
-            _fake_embedding(4)
-        )
+        _configure_batch_success(mock_client, [_fake_embedding(4)])
 
         with patch("search_anything.embed.dotenv.load_dotenv"):
             results = embed_all_pdfs(
@@ -657,9 +716,7 @@ class TestEmbedAllPdfs:
         mock_exists.return_value = False
         mock_client = MagicMock()
         mock_client_ctor.return_value = mock_client
-        mock_client.models.embed_content.return_value = _mock_embed_response(
-            _fake_embedding(4)
-        )
+        _configure_batch_success(mock_client, [_fake_embedding(4)])
 
         with patch("search_anything.embed.dotenv.load_dotenv"):
             results = embed_all_pdfs(
@@ -692,9 +749,7 @@ class TestEmbedAllPdfs:
         mock_exists.return_value = False
         mock_client = MagicMock()
         mock_client_ctor.return_value = mock_client
-        mock_client.models.embed_content.return_value = _mock_embed_response(
-            _fake_embedding(4)
-        )
+        _configure_batch_success(mock_client, [_fake_embedding(4)])
 
         with patch("search_anything.embed.dotenv.load_dotenv"):
             results = embed_all_pdfs(
@@ -727,7 +782,6 @@ class TestEmbedAllPdfs:
         mock_get_coll.return_value = MagicMock()
         mock_exists.return_value = False
 
-        # First call raises, second succeeds.
         mock_client = MagicMock()
         mock_client_ctor.return_value = mock_client
         ok_resp = _mock_embed_response(_fake_embedding(4))
@@ -777,6 +831,42 @@ class TestEmbedAllPdfs:
                 )
 
             assert mock_client.models.embed_content.call_count == 2
+
+    @patch("search_anything.store.get_collection")
+    @patch("search_anything.store.page_exists")
+    @patch("search_anything.store.upsert_page")
+    @patch("search_anything.embed.genai.Client")
+    def test_uses_batch_jobs_when_store_profile_enables_it(
+        self, mock_client_ctor, mock_upsert, mock_exists, mock_get_coll, tmp_path
+    ):
+        docs_dir = tmp_path / "docs"
+        docs_dir.mkdir()
+        _make_pdf(docs_dir / "batch.pdf", num_pages=2)
+        _init_store_metadata(
+            tmp_path / "embed",
+            dimensions=4,
+            use_batch_api=True,
+        )
+
+        mock_get_coll.return_value = MagicMock()
+        mock_exists.return_value = False
+        fake_emb = _fake_embedding(4)
+        mock_client = MagicMock()
+        mock_client_ctor.return_value = mock_client
+        _configure_batch_success(mock_client, [fake_emb, fake_emb])
+
+        with patch("search_anything.embed.dotenv.load_dotenv"):
+            results = embed_all_pdfs(
+                docs_dir,
+                tmp_path / "embed",
+                api_key="k",
+                dimensions=4,
+                max_workers=1,
+            )
+
+        assert len(results) == 2
+        mock_client.batches.create_embeddings.assert_called_once()
+        mock_client.models.embed_content.assert_not_called()
 
     # -- multi-PDF --
 
@@ -830,9 +920,7 @@ class TestEmbedAllPdfs:
         mock_exists.side_effect = [True, False, False]
         mock_client = MagicMock()
         mock_client_ctor.return_value = mock_client
-        mock_client.models.embed_content.return_value = _mock_embed_response(
-            _fake_embedding(4)
-        )
+        _configure_batch_success(mock_client, [_fake_embedding(4), _fake_embedding(4)])
 
         with patch("search_anything.embed.dotenv.load_dotenv"):
             results = embed_all_pdfs(
@@ -865,9 +953,7 @@ class TestEmbedAllPdfs:
         mock_exists.return_value = False
         mock_client = MagicMock()
         mock_client_ctor.return_value = mock_client
-        mock_client.models.embed_content.return_value = _mock_embed_response(
-            _fake_embedding(4)
-        )
+        _configure_batch_success(mock_client, [_fake_embedding(4)])
 
         with patch("search_anything.embed.dotenv.load_dotenv"):
             results = embed_all_pdfs(
@@ -907,9 +993,7 @@ class TestEmbedAllPdfs:
         mock_exists.return_value = False
         mock_client = MagicMock()
         mock_client_ctor.return_value = mock_client
-        mock_client.models.embed_content.return_value = _mock_embed_response(
-            _fake_embedding(4)
-        )
+        _configure_batch_success(mock_client, [_fake_embedding(4), _fake_embedding(4)])
 
         with patch("search_anything.embed.dotenv.load_dotenv"):
             results = embed_all_pdfs(
@@ -944,9 +1028,7 @@ class TestEmbedAllPdfs:
         mock_exists.return_value = False
         mock_client = MagicMock()
         mock_client_ctor.return_value = mock_client
-        mock_client.models.embed_content.return_value = _mock_embed_response(
-            _fake_embedding(4)
-        )
+        _configure_batch_success(mock_client, [_fake_embedding(4)])
 
         with patch("search_anything.embed.dotenv.load_dotenv"):
             results = embed_all_pdfs(
@@ -988,9 +1070,7 @@ class TestEmbedAllPdfs:
         mock_exists.return_value = False
         mock_client = MagicMock()
         mock_client_ctor.return_value = mock_client
-        mock_client.models.embed_content.return_value = _mock_embed_response(
-            _fake_embedding(4)
-        )
+        _configure_batch_success(mock_client, [_fake_embedding(4)] * 3)
 
         with patch("search_anything.embed.dotenv.load_dotenv"):
             results = embed_all_pdfs(

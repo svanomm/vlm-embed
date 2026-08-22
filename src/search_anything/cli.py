@@ -19,6 +19,7 @@ from search_anything.contract import (
     DEFAULT_MAX_WORKERS,
     DEFAULT_MODEL,
     DEFAULT_RETRIEVAL_TASK,
+    DEFAULT_USE_BATCH_API,
     DEFAULT_USE_ENTERPRISE,
     ENV_API_KEY,
     ENV_DIMENSIONS,
@@ -150,11 +151,15 @@ def _print_store_profile(title: str, metadata: dict[str, object]) -> None:
         ("dpi", "dpi"),
         ("image format", "image_format"),
         ("retrieval task", "retrieval_task"),
+        ("document batch API", "use_batch_api"),
         ("query template version", "query_template_version"),
         ("document template version", "document_template_version"),
     )
     for label, key in fields:
-        print(f"  {_DIM}{label}:{_R} {metadata[key]}")
+        value = metadata[key]
+        if key == "use_batch_api":
+            value = "enabled" if bool(value) else "disabled"
+        print(f"  {_DIM}{label}:{_R} {value}")
 
 
 def _resolve_init_retrieval_task(
@@ -177,6 +182,29 @@ def _resolve_init_retrieval_task(
         return (response or DEFAULT_RETRIEVAL_TASK).strip() or DEFAULT_RETRIEVAL_TASK
 
     return DEFAULT_RETRIEVAL_TASK
+
+
+def _resolve_init_use_batch_api(
+    use_batch_api: bool | None,
+    *,
+    existing_metadata: dict[str, object] | None,
+) -> bool:
+    """Resolve whether document embedding should use Gemini batch jobs."""
+    if use_batch_api is not None:
+        return use_batch_api
+
+    if existing_metadata is not None:
+        return bool(existing_metadata.get("use_batch_api", DEFAULT_USE_BATCH_API))
+
+    return DEFAULT_USE_BATCH_API
+
+
+def _print_batch_api_warning() -> None:
+    """Print the user-facing Gemini Batch API turnaround warning."""
+    print(
+        f"\n{_YELLOW}Warning:{_R} Gemini Batch API jobs can take up to 24 hours "
+        "to finish, but are usually shorter than that."
+    )
 
 
 def _estimate_pending_embedding_cost(
@@ -260,9 +288,16 @@ def cmd_init(args: argparse.Namespace) -> int:
         getattr(args, "retrieval_task", None),
         existing_metadata=existing_metadata,
     )
+    use_batch_api = _resolve_init_use_batch_api(
+        getattr(args, "use_batch_api", None),
+        existing_metadata=existing_metadata,
+    )
 
     if existing_metadata is not None:
         _print_store_profile("Current database metadata", existing_metadata)
+
+    if use_batch_api:
+        _print_batch_api_warning()
 
     metadata = ensure_store_compatibility(
         embed_dir,
@@ -271,6 +306,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         dpi=dpi,
         image_format=image_format,
         retrieval_task=retrieval_task,
+        use_batch_api=use_batch_api,
         initialize_if_missing=True,
     )
 
@@ -306,6 +342,9 @@ def cmd_embed(args: argparse.Namespace) -> int:
     docs_dir = Path(args.docs_dir)
     embed_dir = Path(args.embed_dir)
     metadata = require_store_metadata(embed_dir)
+
+    if metadata["use_batch_api"]:
+        _print_batch_api_warning()
 
     print(f"\n{_BOLD}Estimating embedding cost for pending supported files…{_R}\n")
     estimate = _estimate_pending_embedding_cost(
@@ -591,6 +630,15 @@ def _build_parser() -> argparse.ArgumentParser:
             f"Defaults to {DEFAULT_RETRIEVAL_TASK} when not otherwise provided."
         ),
     )
+    p_init.add_argument(
+        "--use-batch-api",
+        action="store_true",
+        default=None,
+        help=(
+            "Opt in to Gemini Batch API for document embedding. Batch jobs can "
+            "take up to 24 hours, though most finish sooner."
+        ),
+    )
 
     # --- embed ---
     p_embed = sub.add_parser(
@@ -604,7 +652,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-workers",
         type=int,
         default=None,
-        help=f"Thread pool size (default: {DEFAULT_MAX_WORKERS}).",
+        help=(
+            "Worker count for local preprocessing and non-batch document "
+            "embedding requests "
+            f"(default: {DEFAULT_MAX_WORKERS})."
+        ),
     )
     p_embed.add_argument(
         "--max-retries",

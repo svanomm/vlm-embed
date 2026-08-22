@@ -103,9 +103,33 @@ class TestStoreMetadataCompatibility:
         assert metadata["schema_version"] == "3"
         assert metadata["dpi"] == 300
         assert metadata["retrieval_task"] == "search result"
+        assert metadata["use_batch_api"] is False
 
         loaded = load_store_metadata(tmp_path)
         assert loaded == metadata
+
+    def test_loads_legacy_metadata_without_batch_flag(self, tmp_path):
+        (tmp_path / "store_meta.json").write_text(
+            json.dumps(
+                {
+                    "provider": "google-genai",
+                    "schema_version": "3",
+                    "model": "gemini-embedding-2",
+                    "dimensions": 3072,
+                    "dpi": 300,
+                    "image_format": "png",
+                    "retrieval_task": "search result",
+                    "query_template_version": "gemini-embedding-2-retrieval-v1",
+                    "document_template_version": "gemini-embedding-2-retrieval-v1",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        metadata = load_store_metadata(tmp_path)
+
+        assert metadata is not None
+        assert metadata["use_batch_api"] is False
 
     def test_missing_metadata_raises_when_initialization_disabled(self, tmp_path):
         with pytest.raises(RuntimeError, match="Run 'search init'"):

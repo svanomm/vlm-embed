@@ -4,6 +4,10 @@
 
 It uses the Google `gemini-embedding-2` model through `google-genai`, supports recursive ingestion, and stores vectors plus local metadata under `embeddings/`.
 
+Document ingestion can optionally use Gemini Batch API jobs to reduce embedding
+cost. Search-time query embedding always stays on the regular API so interactive
+lookups do not wait on batch turnaround.
+
 ## What It Supports
 
 Recursive ingestion scans `docs/` and embeds supported file types:
@@ -65,6 +69,9 @@ Config resolution order is:
 
 Use `GOOGLE_GENAI_USE_ENTERPRISE=True` only when you intend to route requests through the Google enterprise/Vertex backend. For a normal Gemini API key, leave it unset.
 
+`search embed` uses Gemini batch embeddings, which are only available on the Gemini
+Developer API. Leave `GOOGLE_GENAI_USE_ENTERPRISE` unset when embedding documents.
+
 ## Quick Start
 
 Initialize workspace directories:
@@ -87,6 +94,14 @@ Embed recursively from `docs/`:
 ```bash
 uv run search embed
 ```
+
+Batch embedding is opt-in at `search init` time via `--use-batch-api`. It is
+disabled by default.
+
+When enabled, batch embedding trades latency for lower cost. Gemini's Batch API
+docs currently note 50% pricing relative to the standard interactive API and a
+target completion window of up to 24 hours, although smaller jobs often finish
+much sooner.
 
 Launch search UI:
 
@@ -121,11 +136,17 @@ uv run search
 Subcommands:
 
 ```bash
-uv run search init [--docs-dir] [--embed-dir] [--model] [--dpi] [--format] [--dimensions] [--retrieval-task]
+uv run search init [--docs-dir] [--embed-dir] [--model] [--dpi] [--format] [--dimensions] [--retrieval-task] [--use-batch-api]
 uv run search embed [--docs-dir] [--embed-dir] [--api-key] [--max-workers] [--max-retries] [-y]
 uv run search search [--embed-dir] [--api-key] [--port]
 uv run search estimate-cost [--docs-dir] [--dpi]
 uv run search reset-store [--embed-dir] [-y]
+```
+
+Enable batch document embedding when initializing a new database:
+
+```bash
+uv run search init --use-batch-api
 ```
 
 ## Search UI Notes

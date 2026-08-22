@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,7 @@ from search_anything.contract import (
     DEFAULT_MODEL,
     DEFAULT_QUERY_TEMPLATE_VERSION,
     DEFAULT_RETRIEVAL_TASK,
+    DEFAULT_USE_BATCH_API,
     DEFAULT_USE_ENTERPRISE,
     ENV_API_KEY,
     ENV_USE_ENTERPRISE,
@@ -76,6 +78,22 @@ _TEXT_CHUNK_SIZE = 1500
 _TEXT_CHUNK_OVERLAP = 200
 _MEDIA_SEGMENT_COUNT = 3
 _VIDEO_SEGMENT_WINDOWS = (("0s", "40s"), ("40s", "80s"), ("80s", "120s"))
+_BATCH_MAX_REQUESTS = 32
+_BATCH_MAX_INLINE_BYTES = 8 * 1024 * 1024
+_BATCH_POLL_INTERVAL_SECONDS = 5.0
+
+_BATCH_ACTIVE_STATES = {
+    types.JobState.JOB_STATE_QUEUED,
+    types.JobState.JOB_STATE_PENDING,
+    types.JobState.JOB_STATE_RUNNING,
+    types.JobState.JOB_STATE_CANCELLING,
+    types.JobState.JOB_STATE_UPDATING,
+}
+
+_BATCH_SUCCESS_STATES = {
+    types.JobState.JOB_STATE_SUCCEEDED,
+    types.JobState.JOB_STATE_PARTIALLY_SUCCEEDED,
+}
 
 
 @dataclass(frozen=True)
@@ -90,6 +108,14 @@ class _PendingEmbedTask:
     mime_type: str | None = None
     byte_range: tuple[int, int] | None = None
     video_offsets: tuple[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class _PreparedEmbedRequest:
+    task: _PendingEmbedTask
+    content: types.Content
+    image_cache_path: str
+    payload_bytes: int
 
 
 def _iter_supported_files(docs_dir: Path) -> list[Path]:
@@ -349,6 +375,299 @@ def _build_genai_client(api_key: str):
     return genai.Client(api_key=api_key)
 
 
+def _build_image_content(image_bytes: bytes, *, mime_type: str) -> types.Content:
+    """Build a Gemini content payload for image bytes."""
+    return types.Content(
+        parts=[
+            types.Part.from_bytes(
+                data=image_bytes,
+                mime_type=mime_type,
+            )
+        ]
+    )
+
+
+def _build_text_content(text: str) -> types.Content:
+    """Build a Gemini content payload for plain text."""
+    return types.Content(parts=[types.Part.from_text(text=text)])
+
+
+def _build_media_content(
+    file_bytes: bytes,
+    *,
+    mime_type: str,
+    segment_label: str | None = None,
+    video_offsets: tuple[str, str] | None = None,
+) -> types.Content:
+    """Build a Gemini content payload for non-text media bytes."""
+    media_part = types.Part.from_bytes(data=file_bytes, mime_type=mime_type)
+    if video_offsets is not None:
+        media_part.video_metadata = types.VideoMetadata(
+            start_offset=video_offsets[0],
+            end_offset=video_offsets[1],
+            fps=1.0,
+        )
+
+    parts: list[types.Part] = []
+    if segment_label:
+        parts.append(types.Part.from_text(text=f"segment: {segment_label}"))
+    parts.append(media_part)
+    return types.Content(parts=parts)
+
+
+def _segment_label(ordinal: int) -> str:
+    """Return a stable beginning/middle/end label for segmented media."""
+    labels = ("beginning", "middle", "end")
+    return labels[min(ordinal, _MEDIA_SEGMENT_COUNT - 1)]
+
+
+def _prepare_pending_embed_request(
+    task: _PendingEmbedTask,
+    *,
+    dpi: int,
+    image_format: str,
+) -> _PreparedEmbedRequest:
+    """Resolve one pending task into a batchable Gemini content payload."""
+    if task.kind == "pdf":
+        base64_str, image_path = render_page_image(
+            task.source_path,
+            task.ordinal,
+            dpi,
+            image_format,
+            task.images_dir,
+        )
+        image_bytes = base64.b64decode(base64_str)
+        mime_type = "image/jpeg" if image_format == "jpeg" else "image/png"
+        content = _build_image_content(image_bytes, mime_type=mime_type)
+        return _PreparedEmbedRequest(
+            task=task,
+            content=content,
+            image_cache_path=str(image_path),
+            payload_bytes=len(image_bytes),
+        )
+
+    if task.kind == "image":
+        image_bytes = task.source_path.read_bytes()
+        content = _build_image_content(
+            image_bytes,
+            mime_type=task.mime_type or _resolve_media_mime(task.source_path),
+        )
+        return _PreparedEmbedRequest(
+            task=task,
+            content=content,
+            image_cache_path=str(task.source_path),
+            payload_bytes=len(image_bytes),
+        )
+
+    if task.kind == "text":
+        prepared = prepare_text_document(task.text_chunk or "", title=task.source_path.name)
+        encoded = prepared.encode("utf-8")
+        return _PreparedEmbedRequest(
+            task=task,
+            content=_build_text_content(prepared),
+            image_cache_path="",
+            payload_bytes=len(encoded),
+        )
+
+    if task.kind == "audio":
+        file_bytes = task.source_path.read_bytes()
+        if task.byte_range is not None:
+            start, end = task.byte_range
+            segment_bytes = file_bytes[start:end]
+        else:
+            segment_bytes = file_bytes
+        if not segment_bytes:
+            segment_bytes = file_bytes
+        label = _segment_label(task.ordinal)
+        content = _build_media_content(
+            segment_bytes,
+            mime_type=task.mime_type or "audio/wav",
+            segment_label=label,
+        )
+        return _PreparedEmbedRequest(
+            task=task,
+            content=content,
+            image_cache_path="",
+            payload_bytes=len(segment_bytes) + len(label.encode("utf-8")),
+        )
+
+    if task.kind == "video":
+        video_bytes = task.source_path.read_bytes()
+        label = _segment_label(task.ordinal)
+        content = _build_media_content(
+            video_bytes,
+            mime_type=task.mime_type or "video/mp4",
+            segment_label=label,
+            video_offsets=task.video_offsets,
+        )
+        return _PreparedEmbedRequest(
+            task=task,
+            content=content,
+            image_cache_path="",
+            payload_bytes=len(video_bytes) + len(label.encode("utf-8")),
+        )
+
+    raise ValueError(f"Unsupported task kind: {task.kind}")
+
+
+def _prepare_pending_embed_requests(
+    tasks: list[_PendingEmbedTask],
+    *,
+    dpi: int,
+    image_format: str,
+    max_workers: int,
+) -> list[_PreparedEmbedRequest]:
+    """Prepare one candidate batch worth of requests with local concurrency."""
+    if not tasks:
+        return []
+
+    if max_workers <= 1 or len(tasks) == 1:
+        return [
+            _prepare_pending_embed_request(task, dpi=dpi, image_format=image_format)
+            for task in tasks
+        ]
+
+    worker_count = min(max_workers, len(tasks))
+
+    def _prepare(task: _PendingEmbedTask) -> _PreparedEmbedRequest:
+        return _prepare_pending_embed_request(task, dpi=dpi, image_format=image_format)
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        return list(executor.map(_prepare, tasks))
+
+
+def _iter_prepared_batch_chunks(
+    prepared_requests: list[_PreparedEmbedRequest],
+):
+    """Yield inline batch chunks within conservative request-count/size limits."""
+    chunk: list[_PreparedEmbedRequest] = []
+    payload_bytes = 0
+
+    for prepared in prepared_requests:
+        request_bytes = max(prepared.payload_bytes, 1)
+        exceeds_count = len(chunk) >= _BATCH_MAX_REQUESTS
+        exceeds_bytes = bool(chunk) and (
+            payload_bytes + request_bytes > _BATCH_MAX_INLINE_BYTES
+        )
+        if exceeds_count or exceeds_bytes:
+            yield chunk
+            chunk = []
+            payload_bytes = 0
+
+        chunk.append(prepared)
+        payload_bytes += request_bytes
+
+    if chunk:
+        yield chunk
+
+
+def _await_batch_job(client, batch_job):
+    """Poll a Gemini batch job until it reaches a terminal state."""
+    current = batch_job
+    batch_name = getattr(current, "name", "")
+    if not batch_name:
+        raise RuntimeError("Batch job did not return a job name.")
+
+    first_poll = True
+    while True:
+        state = getattr(current, "state", None)
+        if state in _BATCH_SUCCESS_STATES:
+            return current
+        if state not in _BATCH_ACTIVE_STATES:
+            return current
+
+        if not first_poll:
+            time.sleep(_BATCH_POLL_INTERVAL_SECONDS)
+
+        current = client.batches.get(name=batch_name)
+        first_poll = False
+
+
+def _build_batch_embed_result(
+    prepared: _PreparedEmbedRequest,
+    *,
+    embedding: list[float],
+    settings_hash: str,
+) -> EmbedResult:
+    """Create a store-ready result record from one prepared batch response."""
+    metadata: PageMetadata = {
+        "doc_path": str(prepared.task.source_path),
+        "page_number": prepared.task.ordinal + 1,
+        "doc_hash": prepared.task.doc_hash,
+        "settings_hash": settings_hash,
+        "image_cache_path": prepared.image_cache_path,
+    }
+    return EmbedResult(
+        page_id=prepared.task.page_id,
+        embedding=embedding,
+        metadata=metadata,
+    )
+
+
+def _build_task_failure(
+    task: _PendingEmbedTask,
+    *,
+    max_retries: int,
+    detail: str,
+) -> RuntimeError:
+    """Build a consistent task-level failure exception."""
+    suffix = f": {detail}" if detail else ""
+    return RuntimeError(
+        f"Task '{task.page_id}' from '{task.source_path.name}' failed after "
+        f"{max_retries} attempt(s){suffix}"
+    )
+
+
+def _submit_interactive_embedding(
+    prepared: _PreparedEmbedRequest,
+    *,
+    model: str,
+    api_key: str,
+    dimensions: int,
+) -> list[float]:
+    """Embed one prepared request on the regular synchronous Gemini API."""
+    client = _build_genai_client(api_key)
+    response = client.models.embed_content(
+        model=model,
+        contents=[prepared.content],
+        config=types.EmbedContentConfig(output_dimensionality=dimensions),
+    )
+    return _extract_embedding_values(response)
+
+
+def _submit_embedding_batch(
+    client,
+    *,
+    model: str,
+    prepared_chunk: list[_PreparedEmbedRequest],
+    dimensions: int,
+):
+    """Create one Gemini embeddings batch job for a prepared chunk."""
+    try:
+        return client.batches.create_embeddings(
+            model=model,
+            src=types.EmbeddingsBatchJobSource(
+                inlined_requests=types.EmbedContentBatch(
+                    contents=[prepared.content for prepared in prepared_chunk],
+                    config=types.EmbedContentConfig(
+                        output_dimensionality=dimensions,
+                    ),
+                )
+            ),
+            config=types.CreateEmbeddingsBatchJobConfig(
+                display_name="search-anything-embed"
+            ),
+        )
+    except ValueError as exc:
+        if "does not support batches.create_embeddings" in str(exc):
+            raise RuntimeError(
+                "Gemini batch embeddings are only available through the Gemini "
+                "Developer API. Leave GOOGLE_GENAI_USE_ENTERPRISE unset for "
+                "document embedding."
+            ) from exc
+        raise
+
+
 def _extract_embedding_values(response) -> list[float]:
     """Return the first embedding values list from a google-genai response."""
     return list(response.embeddings[0].values)
@@ -496,14 +815,7 @@ def embed_image_page(
     """
     mime = mime_type or ("image/jpeg" if image_format == "jpeg" else "image/png")
     image_bytes = base64.b64decode(base64_str)
-    content = types.Content(
-        parts=[
-            types.Part.from_bytes(
-                data=image_bytes,
-                mime_type=mime,
-            )
-        ]
-    )
+    content = _build_image_content(image_bytes, mime_type=mime)
     client = _build_genai_client(api_key)
     response = client.models.embed_content(
         model=model,
@@ -543,19 +855,12 @@ def _embed_media_part(
     video_offsets: tuple[str, str] | None = None,
 ) -> list[float]:
     """Embed a non-text media part (image/audio/video)."""
-    media_part = types.Part.from_bytes(data=file_bytes, mime_type=mime_type)
-    if video_offsets is not None:
-        media_part.video_metadata = types.VideoMetadata(
-            start_offset=video_offsets[0],
-            end_offset=video_offsets[1],
-            fps=1.0,
-        )
-
-    parts = [media_part]
-    if segment_label:
-        parts.insert(0, types.Part.from_text(text=f"segment: {segment_label}"))
-
-    content = types.Content(parts=parts)
+    content = _build_media_content(
+        file_bytes,
+        mime_type=mime_type,
+        segment_label=segment_label,
+        video_offsets=video_offsets,
+    )
     client = _build_genai_client(api_key)
     response = client.models.embed_content(
         model=model,
@@ -616,6 +921,10 @@ def embed_all_pdfs(
     PDF, image, text/markdown, audio, and video. Existing vectors are skipped
     by stable IDs so the ingestion remains incremental across repeated runs.
 
+    Document ingestion uses Gemini's Batch API only when the persisted store
+    profile has ``use_batch_api=True``. Query embedding always remains on the
+    regular synchronous API in :func:`embed_text_query` to keep search latency low.
+
     Args:
         docs_dir: Directory containing source files.
         embed_dir: Root directory for embedding artefacts (image cache + DB).
@@ -626,7 +935,7 @@ def embed_all_pdfs(
         image_format: Optional runtime check against the stored image format.
         dimensions: Optional runtime check against the stored embedding dimensions.
         retrieval_task: Optional runtime check against the stored retrieval task.
-        max_workers: Thread pool size for parallel embedding.
+        max_workers: Worker count for local preprocessing and non-batch requests.
         max_retries: Number of attempts per task before raising an error.
 
     Returns:
@@ -672,6 +981,7 @@ def embed_all_pdfs(
             if retrieval_task is None
             else retrieval_task
         ),
+        use_batch_api=stored_profile.get("use_batch_api", DEFAULT_USE_BATCH_API),
         query_template_version=stored_profile["query_template_version"],
         document_template_version=stored_profile["document_template_version"],
         initialize_if_missing=False,
@@ -681,6 +991,7 @@ def embed_all_pdfs(
     dpi = stored_profile["dpi"]
     image_format = stored_profile["image_format"]
     dimensions = stored_profile["dimensions"]
+    use_batch_api = stored_profile.get("use_batch_api", DEFAULT_USE_BATCH_API)
 
     source_files = _iter_supported_files(docs_dir)
     if not source_files:
@@ -697,123 +1008,163 @@ def embed_all_pdfs(
 
     if not pending:
         return []
-
-    def _embed_task(task: _PendingEmbedTask) -> EmbedResult:
-        last_exc: Exception | None = None
-        for attempt in range(max_retries):
-            try:
-                image_cache_path = ""
-                if task.kind == "pdf":
-                    base64_str, image_path = render_page_image(
-                        task.source_path,
-                        task.ordinal,
-                        dpi,
-                        image_format,
-                        task.images_dir,
-                    )
-                    embedding = embed_image_page(
-                        base64_str,
-                        model=model,
-                        api_key=resolved_key,
-                        dimensions=dimensions,
-                        image_format=image_format,
-                    )
-                    image_cache_path = str(image_path)
-                elif task.kind == "image":
-                    base64_str = base64.b64encode(task.source_path.read_bytes()).decode(
-                        "utf-8"
-                    )
-                    embedding = embed_image_page(
-                        base64_str,
-                        model=model,
-                        api_key=resolved_key,
-                        dimensions=dimensions,
-                        image_format=image_format,
-                        mime_type=task.mime_type,
-                    )
-                    image_cache_path = str(task.source_path)
-                elif task.kind == "text":
-                    embedding = embed_text_document(
-                        task.text_chunk or "",
-                        title=task.source_path.name,
-                        model=model,
-                        api_key=resolved_key,
-                        dimensions=dimensions,
-                    )
-                elif task.kind == "audio":
-                    file_bytes = task.source_path.read_bytes()
-                    if task.byte_range is not None:
-                        start, end = task.byte_range
-                        segment_bytes = file_bytes[start:end]
-                    else:
-                        segment_bytes = file_bytes
-                    if not segment_bytes:
-                        segment_bytes = file_bytes
-                    label = ("beginning", "middle", "end")[
-                        min(task.ordinal, _MEDIA_SEGMENT_COUNT - 1)
-                    ]
-                    embedding = _embed_media_part(
-                        segment_bytes,
-                        mime_type=task.mime_type or "audio/wav",
-                        model=model,
-                        api_key=resolved_key,
-                        dimensions=dimensions,
-                        segment_label=label,
-                    )
-                elif task.kind == "video":
-                    label = ("beginning", "middle", "end")[
-                        min(task.ordinal, _MEDIA_SEGMENT_COUNT - 1)
-                    ]
-                    embedding = _embed_media_part(
-                        task.source_path.read_bytes(),
-                        mime_type=task.mime_type or "video/mp4",
-                        model=model,
-                        api_key=resolved_key,
-                        dimensions=dimensions,
-                        segment_label=label,
-                        video_offsets=task.video_offsets,
-                    )
-                else:
-                    raise ValueError(f"Unsupported task kind: {task.kind}")
-
-                metadata: PageMetadata = {
-                    "doc_path": str(task.source_path),
-                    "page_number": task.ordinal + 1,
-                    "doc_hash": task.doc_hash,
-                    "settings_hash": settings_hash,
-                    "image_cache_path": image_cache_path,
-                }
-                return EmbedResult(
-                    page_id=task.page_id,
-                    embedding=embedding,
-                    metadata=metadata,
-                )
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-                if attempt < max_retries - 1:
-                    continue
-        error_detail = (
-            f": {type(last_exc).__name__}: {last_exc}" if last_exc is not None else ""
-        )
-        raise RuntimeError(
-            f"Task '{task.page_id}' from '{task.source_path.name}' failed after "
-            f"{max_retries} attempt(s){error_detail}"
-        ) from last_exc
-
     results: list[EmbedResult] = []
+    attempts = {task.page_id: 0 for task in pending}
+    pending_queue = list(pending)
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(_embed_task, task): task for task in pending}
+    if not use_batch_api:
         with tqdm(total=len(pending), desc="Embedding tasks", leave=False) as pbar:
-            for future in as_completed(futures):
-                result = future.result()  # re-raises any RuntimeError from _embed_task
-                _store.upsert_page(
-                    collection,
-                    result["page_id"],
-                    result["embedding"],
-                    result["metadata"],
+            while pending_queue:
+                candidate_tasks = pending_queue[:_BATCH_MAX_REQUESTS]
+                pending_queue = pending_queue[_BATCH_MAX_REQUESTS:]
+                prepared_candidate = _prepare_pending_embed_requests(
+                    candidate_tasks,
+                    dpi=dpi,
+                    image_format=image_format,
+                    max_workers=max_workers,
                 )
-                results.append(result)
-                pbar.update(1)
+                worker_count = min(max_workers, len(prepared_candidate))
+                with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                    futures = {}
+                    for prepared in prepared_candidate:
+                        attempts[prepared.task.page_id] += 1
+                        futures[
+                            executor.submit(
+                                _submit_interactive_embedding,
+                                prepared,
+                                model=model,
+                                api_key=resolved_key,
+                                dimensions=dimensions,
+                            )
+                        ] = prepared
+
+                    retry_tasks: list[_PendingEmbedTask] = []
+                    for future in as_completed(futures):
+                        prepared = futures[future]
+                        try:
+                            embedding = future.result()
+                        except Exception as exc:  # noqa: BLE001
+                            if attempts[prepared.task.page_id] < max_retries:
+                                retry_tasks.append(prepared.task)
+                                continue
+
+                            detail = f"{type(exc).__name__}: {exc}"
+                            raise _build_task_failure(
+                                prepared.task,
+                                max_retries=max_retries,
+                                detail=detail,
+                            ) from exc
+
+                        result = _build_batch_embed_result(
+                            prepared,
+                            embedding=embedding,
+                            settings_hash=settings_hash,
+                        )
+                        _store.upsert_page(
+                            collection,
+                            result["page_id"],
+                            result["embedding"],
+                            result["metadata"],
+                        )
+                        results.append(result)
+                        pbar.update(1)
+
+                    pending_queue = retry_tasks + pending_queue
+
+        return results
+
+    client = _build_genai_client(resolved_key)
+    with tqdm(total=len(pending), desc="Embedding tasks", leave=False) as pbar:
+        while pending_queue:
+            candidate_tasks = pending_queue[:_BATCH_MAX_REQUESTS]
+            pending_queue = pending_queue[_BATCH_MAX_REQUESTS:]
+            prepared_candidate = _prepare_pending_embed_requests(
+                candidate_tasks,
+                dpi=dpi,
+                image_format=image_format,
+                max_workers=max_workers,
+            )
+
+            for prepared_chunk in _iter_prepared_batch_chunks(prepared_candidate):
+                for prepared in prepared_chunk:
+                    attempts[prepared.task.page_id] += 1
+
+                try:
+                    batch_job = _submit_embedding_batch(
+                        client,
+                        model=model,
+                        prepared_chunk=prepared_chunk,
+                        dimensions=dimensions,
+                    )
+                    batch_job = _await_batch_job(client, batch_job)
+                    if batch_job.state not in _BATCH_SUCCESS_STATES:
+                        raise RuntimeError(
+                            f"Batch job ended in state {batch_job.state}: "
+                            f"{getattr(batch_job, 'error', None)}"
+                        )
+                    responses = list(
+                        getattr(batch_job.dest, "inlined_embed_content_responses", None)
+                        or []
+                    )
+                    if len(responses) != len(prepared_chunk):
+                        raise RuntimeError(
+                            "Batch job returned "
+                            f"{len(responses)} response(s) for "
+                            f"{len(prepared_chunk)} request(s)."
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    retryable = [
+                        prepared.task
+                        for prepared in prepared_chunk
+                        if attempts[prepared.task.page_id] < max_retries
+                    ]
+                    exhausted = [
+                        prepared.task
+                        for prepared in prepared_chunk
+                        if attempts[prepared.task.page_id] >= max_retries
+                    ]
+                    pending_queue = retryable + pending_queue
+                    if exhausted:
+                        detail = f"{type(exc).__name__}: {exc}"
+                        raise _build_task_failure(
+                            exhausted[0],
+                            max_retries=max_retries,
+                            detail=detail,
+                        ) from exc
+                    continue
+
+                for prepared, response in zip(prepared_chunk, responses):
+                    response_obj = getattr(response, "response", None)
+                    error_obj = getattr(response, "error", None)
+                    embedding_obj = getattr(response_obj, "embedding", None)
+                    if error_obj is not None or embedding_obj is None:
+                        if attempts[prepared.task.page_id] < max_retries:
+                            pending_queue.append(prepared.task)
+                            continue
+
+                        error_detail = (
+                            str(error_obj)
+                            if error_obj is not None
+                            else "Batch response did not include an embedding."
+                        )
+                        raise _build_task_failure(
+                            prepared.task,
+                            max_retries=max_retries,
+                            detail=error_detail,
+                        )
+
+                    result = _build_batch_embed_result(
+                        prepared,
+                        embedding=list(embedding_obj.values),
+                        settings_hash=settings_hash,
+                    )
+                    _store.upsert_page(
+                        collection,
+                        result["page_id"],
+                        result["embedding"],
+                        result["metadata"],
+                    )
+                    results.append(result)
+                    pbar.update(1)
 
     return results

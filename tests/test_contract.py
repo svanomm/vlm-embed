@@ -16,6 +16,7 @@ from search_anything.contract import (
     DEFAULT_MODEL,
     DEFAULT_QUERY_TEMPLATE_VERSION,
     DEFAULT_RETRIEVAL_TASK,
+    DEFAULT_USE_BATCH_API,
     DEFAULT_USE_ENTERPRISE,
     EMBEDDING_PROVIDER,
     ENV_API_KEY,
@@ -66,6 +67,9 @@ class TestDefaults:
 
     def test_use_enterprise_default(self):
         assert DEFAULT_USE_ENTERPRISE is False
+
+    def test_use_batch_api_default(self):
+        assert DEFAULT_USE_BATCH_API is False
 
     def test_retrieval_task_default(self):
         assert DEFAULT_RETRIEVAL_TASK == "search result"
@@ -207,9 +211,11 @@ class TestTypedDicts:
             "dpi": 300,
             "image_format": "png",
             "retrieval_task": "search result",
+            "use_batch_api": False,
             "query_template_version": "gemini-embedding-2-retrieval-v1",
             "document_template_version": "gemini-embedding-2-retrieval-v1",
         }
         assert metadata["provider"] == "google-genai"
         assert metadata["dimensions"] == 3072
         assert metadata["retrieval_task"] == "search result"
+        assert metadata["use_batch_api"] is False
