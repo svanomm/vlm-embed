@@ -48,7 +48,7 @@ def _ns(**kwargs) -> argparse.Namespace:
         "dpi": None,
         "image_format": None,
         "dimensions": None,
-        "retrieval_task": DEFAULT_RETRIEVAL_TASK,
+        "retrieval_task": None,
         "max_workers": None,
         "max_retries": None,
         "yes": False,
@@ -147,7 +147,7 @@ class TestBuildParser:
         assert args.dpi is None
         assert args.image_format is None
         assert args.dimensions is None
-        assert args.retrieval_task == DEFAULT_RETRIEVAL_TASK
+        assert args.retrieval_task is None
 
     def test_init_accepts_profile_flags(self):
         args = self.parser.parse_args(
@@ -262,6 +262,39 @@ class TestCmdInit:
         assert metadata is not None
         assert metadata["retrieval_task"] == DEFAULT_RETRIEVAL_TASK
 
+    def test_prompts_for_instruction_override_on_new_store(self, tmp_path):
+        args = argparse.Namespace(
+            docs_dir=str(tmp_path / "docs"),
+            embed_dir=str(tmp_path / "embeddings"),
+            model=None,
+            dpi=None,
+            image_format=None,
+            dimensions=None,
+            retrieval_task=None,
+        )
+
+        with patch("search_anything.cli._can_prompt_user", return_value=True):
+            with patch(
+                "search_anything.cli._prompt_yes_no", return_value=True
+            ) as mock_yes_no:
+                with patch(
+                    "search_anything.cli._prompt_text", return_value="fact checking"
+                ) as mock_prompt_text:
+                    rc = cmd_init(args)
+
+        metadata = load_store_metadata(tmp_path / "embeddings")
+        assert rc == 0
+        assert metadata is not None
+        assert metadata["retrieval_task"] == "fact checking"
+        mock_yes_no.assert_called_once_with(
+            "Override the default embedding instructions for this database?",
+            default=False,
+        )
+        mock_prompt_text.assert_called_once_with(
+            "Retrieval task",
+            default=DEFAULT_RETRIEVAL_TASK,
+        )
+
     def test_returns_zero(self, tmp_path):
         args = argparse.Namespace(
             docs_dir=str(tmp_path / "docs"),
@@ -323,6 +356,46 @@ class TestCmdInit:
             dimensions=512,
             retrieval_task="question answering",
         )
+
+    def test_reports_existing_database_metadata(self, tmp_path, capsys):
+        first = argparse.Namespace(
+            docs_dir=str(tmp_path / "docs"),
+            embed_dir=str(tmp_path / "embeddings"),
+            model="custom-model",
+            dpi=150,
+            image_format="jpeg",
+            dimensions=512,
+            retrieval_task="question answering",
+        )
+        second = argparse.Namespace(
+            docs_dir=str(tmp_path / "docs"),
+            embed_dir=str(tmp_path / "embeddings"),
+            model=None,
+            dpi=None,
+            image_format=None,
+            dimensions=None,
+            retrieval_task=None,
+        )
+
+        cmd_init(first)
+        capsys.readouterr()
+
+        rc = cmd_init(second)
+        output = capsys.readouterr().out
+        metadata = load_store_metadata(tmp_path / "embeddings")
+
+        assert rc == 0
+        assert metadata == _store_metadata(
+            model="custom-model",
+            dpi=150,
+            image_format="jpeg",
+            dimensions=512,
+            retrieval_task="question answering",
+        )
+        assert "Current database metadata" in output
+        assert "custom-model" in output
+        assert "question answering" in output
+        assert "profile unchanged" in output
 
     def test_raises_on_profile_mismatch(self, tmp_path):
         first = argparse.Namespace(
@@ -779,11 +852,23 @@ class TestCmdResetStore:
         defaults.update(kwargs)
         return argparse.Namespace(**defaults)
 
-    def test_cancelled_when_user_declines(self):
+    def test_cancelled_when_confirmation_is_not_yes(self):
         args = self._ns(yes=False)
-        with patch("builtins.input", return_value="n"):
-            rc = cmd_reset_store(args)
+        with patch("builtins.input", return_value="y"):
+            with patch("search_anything.store.reset_store") as mock_reset:
+                rc = cmd_reset_store(args)
         assert rc == 0
+        mock_reset.assert_not_called()
+
+    def test_typing_yes_calls_reset(self, tmp_path):
+        args = self._ns(embed_dir=str(tmp_path), yes=False)
+        with patch("builtins.input", return_value="yes"):
+            with patch(
+                "search_anything.store.reset_store", return_value=[]
+            ) as mock_reset:
+                rc = cmd_reset_store(args)
+        assert rc == 0
+        mock_reset.assert_called_once_with(tmp_path, remove_images=True)
 
     def test_yes_skips_prompt_and_calls_reset(self, tmp_path):
         args = self._ns(embed_dir=str(tmp_path), yes=True)
@@ -887,7 +972,7 @@ class TestInteractiveMenu:
             assert _interactive_menu() == 0
 
     def test_quit_choice_returns_zero(self):
-        with patch("builtins.input", return_value="5"):
+        with patch("builtins.input", return_value="6"):
             assert _interactive_menu() == 0
 
     def test_q_choice_returns_zero(self):
@@ -895,19 +980,21 @@ class TestInteractiveMenu:
             assert _interactive_menu() == 0
 
     def test_invalid_then_quit(self):
-        inputs = iter(["bad_input", "5"])
+        inputs = iter(["bad_input", "6"])
         with patch("builtins.input", side_effect=inputs):
             assert _interactive_menu() == 0
 
     def test_choice_1_calls_cmd_init(self):
-        inputs = iter(["1", "5"])
+        inputs = iter(["1", "6"])
         with patch("builtins.input", side_effect=inputs):
             with patch("search_anything.cli.cmd_init", return_value=0) as mock_init:
                 _interactive_menu()
         mock_init.assert_called_once()
+        args = mock_init.call_args[0][0]
+        assert args.retrieval_task is None
 
     def test_choice_2_calls_cmd_embed(self):
-        inputs = iter(["2", "5"])
+        inputs = iter(["2", "6"])
         with patch("builtins.input", side_effect=inputs):
             with patch("search_anything.cli.cmd_embed", return_value=0) as mock_embed:
                 with patch("dotenv.load_dotenv"):
@@ -915,7 +1002,7 @@ class TestInteractiveMenu:
         mock_embed.assert_called_once()
 
     def test_choice_3_calls_cmd_search(self):
-        inputs = iter(["3", "5"])
+        inputs = iter(["3", "6"])
         with patch("builtins.input", side_effect=inputs):
             with patch("search_anything.cli.cmd_search", return_value=0) as mock_search:
                 with patch("dotenv.load_dotenv"):
@@ -923,10 +1010,19 @@ class TestInteractiveMenu:
         mock_search.assert_called_once()
 
     def test_choice_4_calls_cmd_estimate_cost(self):
-        inputs = iter(["4", "5"])
+        inputs = iter(["4", "6"])
         with patch("builtins.input", side_effect=inputs):
             with patch(
                 "search_anything.cli.cmd_estimate_cost", return_value=0
             ) as mock_est:
                 _interactive_menu()
         mock_est.assert_called_once()
+
+    def test_choice_5_calls_cmd_reset_store(self):
+        inputs = iter(["5", "6"])
+        with patch("builtins.input", side_effect=inputs):
+            with patch(
+                "search_anything.cli.cmd_reset_store", return_value=0
+            ) as mock_reset:
+                _interactive_menu()
+        mock_reset.assert_called_once()

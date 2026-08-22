@@ -58,7 +58,8 @@ _MENU_OPTIONS = [
     ("2", "Embed         — recursively process supported files"),
     ("3", "Search        — launch the Gradio semantic search UI"),
     ("4", "Estimate cost — estimate embedding cost for docs/"),
-    ("5", "Quit"),
+    ("5", "Delete DB     — remove DB/cache/image artifacts"),
+    ("6", "Quit"),
 ]
 
 # ---------------------------------------------------------------------------
@@ -111,6 +112,73 @@ def _prompt_yes_no(prompt: str, *, default: bool = False) -> bool:
         print(f"{_YELLOW}Please answer y or n.{_R}")
 
 
+def _prompt_text(prompt: str, *, default: str | None = None) -> str | None:
+    """Prompt for a text value and return the stripped response."""
+    suffix = f" [{default}]" if default else ""
+    try:
+        answer = input(f"{prompt}{suffix}: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return default
+
+    return answer or default
+
+
+def _prompt_exact_confirmation(prompt: str, *, expected: str = "yes") -> bool:
+    """Prompt for an exact confirmation token and return True on match."""
+    try:
+        answer = input(f'{prompt} Type "{expected}" to confirm: ').strip()
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+    return answer.lower() == expected.lower()
+
+
+def _can_prompt_user() -> bool:
+    """Return True when stdin appears interactive."""
+    stdin = getattr(sys, "stdin", None)
+    return bool(stdin is not None and stdin.isatty())
+
+
+def _print_store_profile(title: str, metadata: dict[str, object]) -> None:
+    """Print persisted store metadata in a stable human-readable order."""
+    print(f"\n{_BOLD}{title}{_R}")
+    fields = (
+        ("provider", "provider"),
+        ("schema version", "schema_version"),
+        ("model", "model"),
+        ("dimensions", "dimensions"),
+        ("dpi", "dpi"),
+        ("image format", "image_format"),
+        ("retrieval task", "retrieval_task"),
+        ("query template version", "query_template_version"),
+        ("document template version", "document_template_version"),
+    )
+    for label, key in fields:
+        print(f"  {_DIM}{label}:{_R} {metadata[key]}")
+
+
+def _resolve_init_retrieval_task(
+    retrieval_task: str | None,
+    *,
+    existing_metadata: dict[str, object] | None,
+) -> str:
+    """Resolve the init retrieval task, prompting on first-time interactive setup."""
+    if retrieval_task is not None:
+        return retrieval_task.strip() or DEFAULT_RETRIEVAL_TASK
+
+    if existing_metadata is not None:
+        return str(existing_metadata["retrieval_task"]).strip() or DEFAULT_RETRIEVAL_TASK
+
+    if _can_prompt_user() and _prompt_yes_no(
+        "Override the default embedding instructions for this database?",
+        default=False,
+    ):
+        response = _prompt_text("Retrieval task", default=DEFAULT_RETRIEVAL_TASK)
+        return (response or DEFAULT_RETRIEVAL_TASK).strip() or DEFAULT_RETRIEVAL_TASK
+
+    return DEFAULT_RETRIEVAL_TASK
+
+
 def _estimate_pending_embedding_cost(
     *,
     docs_dir: Path,
@@ -141,27 +209,41 @@ def _estimate_pending_embedding_cost(
 
 def cmd_init(args: argparse.Namespace) -> int:
     """Create the standard workspace directories and persist the store profile."""
-    from search_anything.store import ensure_store_compatibility  # noqa: PLC0415
+    from search_anything.store import (  # noqa: PLC0415
+        ensure_store_compatibility,
+        load_store_metadata,
+    )
 
     dotenv.load_dotenv()
 
     docs_dir = Path(args.docs_dir)
     embed_dir = Path(args.embed_dir)
-    model = _resolve_str(getattr(args, "model", None), ENV_MODEL, DEFAULT_MODEL)
-    dpi = _resolve_int(getattr(args, "dpi", None), ENV_DPI, DEFAULT_DPI)
+    existing_metadata = load_store_metadata(embed_dir)
+
+    model = _resolve_str(
+        getattr(args, "model", None),
+        ENV_MODEL,
+        existing_metadata["model"] if existing_metadata is not None else DEFAULT_MODEL,
+    )
+    dpi = _resolve_int(
+        getattr(args, "dpi", None),
+        ENV_DPI,
+        existing_metadata["dpi"] if existing_metadata is not None else DEFAULT_DPI,
+    )
     image_format = _resolve_str(
         getattr(args, "image_format", None),
         ENV_IMAGE_FORMAT,
-        DEFAULT_IMAGE_FORMAT,
+        existing_metadata["image_format"]
+        if existing_metadata is not None
+        else DEFAULT_IMAGE_FORMAT,
     )
     dimensions = _resolve_int(
         getattr(args, "dimensions", None),
         ENV_DIMENSIONS,
-        DEFAULT_DIMENSIONS,
+        existing_metadata["dimensions"]
+        if existing_metadata is not None
+        else DEFAULT_DIMENSIONS,
     )
-    retrieval_task = (
-        getattr(args, "retrieval_task", None) or DEFAULT_RETRIEVAL_TASK
-    ).strip() or DEFAULT_RETRIEVAL_TASK
 
     print(f"\n{_BOLD}Initialising project structure…{_R}\n")
 
@@ -174,6 +256,14 @@ def cmd_init(args: argparse.Namespace) -> int:
     for s in statuses:
         _print_path_status(s.label, s.path, s.exists)
 
+    retrieval_task = _resolve_init_retrieval_task(
+        getattr(args, "retrieval_task", None),
+        existing_metadata=existing_metadata,
+    )
+
+    if existing_metadata is not None:
+        _print_store_profile("Current database metadata", existing_metadata)
+
     metadata = ensure_store_compatibility(
         embed_dir,
         model=model,
@@ -184,12 +274,10 @@ def cmd_init(args: argparse.Namespace) -> int:
         initialize_if_missing=True,
     )
 
-    print(f"\n{_BOLD}Store profile{_R}")
-    print(f"  {_DIM}model:{_R} {metadata['model']}")
-    print(f"  {_DIM}dimensions:{_R} {metadata['dimensions']}")
-    print(f"  {_DIM}dpi:{_R} {metadata['dpi']}")
-    print(f"  {_DIM}image format:{_R} {metadata['image_format']}")
-    print(f"  {_DIM}retrieval task:{_R} {metadata['retrieval_task']}")
+    if existing_metadata is None:
+        _print_store_profile("Store profile", metadata)
+    else:
+        print(f"\n{_GREEN}Store already initialized; profile unchanged.{_R}")
 
     print(
         f"\n{_GREEN}Done.{_R} Drop supported files into {_BOLD}{docs_dir}{_R} "
@@ -360,9 +448,9 @@ def cmd_reset_store(args: argparse.Namespace) -> int:
 
     embed_dir = Path(args.embed_dir)
 
-    if not getattr(args, "yes", False) and not _prompt_yes_no(
-        f"Reset store under {embed_dir}? This will remove DB/cache/image artifacts.",
-        default=False,
+    if not getattr(args, "yes", False) and not _prompt_exact_confirmation(
+        f"Delete database under {embed_dir}? This will remove DB/cache/image artifacts.",
+        expected="yes",
     ):
         print(f"\n{_YELLOW}Reset cancelled.{_R}\n")
         return 0
@@ -406,7 +494,7 @@ def _interactive_menu() -> int:
                 dpi=None,
                 image_format=None,
                 dimensions=None,
-                retrieval_task=DEFAULT_RETRIEVAL_TASK,
+                retrieval_task=None,
             )
             cmd_init(ns)
         elif choice == "2":
@@ -432,11 +520,17 @@ def _interactive_menu() -> int:
                 dpi=None,
             )
             cmd_estimate_cost(ns)
-        elif choice in {"5", "q", "quit", "exit"}:
+        elif choice == "5":
+            ns = argparse.Namespace(
+                embed_dir=str(DEFAULT_EMBED_DIR),
+                yes=False,
+            )
+            cmd_reset_store(ns)
+        elif choice in {"6", "q", "quit", "exit"}:
             print(f"\n{_DIM}Bye.{_R}\n")
             return 0
         else:
-            print(f"\n{_YELLOW}Unknown option {choice!r}. Enter 1–5.{_R}\n")
+            print(f"\n{_YELLOW}Unknown option {choice!r}. Enter 1–6.{_R}\n")
 
 
 # ---------------------------------------------------------------------------
@@ -491,10 +585,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_init.add_argument(
         "--retrieval-task",
-        default=DEFAULT_RETRIEVAL_TASK,
+        default=None,
         help=(
-            "Retrieval task label persisted with this store "
-            f"(default: {DEFAULT_RETRIEVAL_TASK})."
+            "Retrieval task label persisted with this store. "
+            f"Defaults to {DEFAULT_RETRIEVAL_TASK} when not otherwise provided."
         ),
     )
 

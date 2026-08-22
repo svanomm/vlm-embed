@@ -71,6 +71,9 @@ Initialize workspace directories:
 uv run search init
 ```
 
+On a brand-new embeddings directory, interactive `init` asks whether to override
+the default embedding instructions before it writes `store_meta.json`.
+
 Initialize with an explicit retrieval profile:
 
 ```bash
@@ -101,7 +104,9 @@ Reset local store artifacts (DB, query cache, metadata, cached images):
 uv run search reset-store
 ```
 
-Use `-y` with `embed` or `reset-store` to skip confirmation prompts.
+Use `-y` with `embed` to skip its confirmation prompt.
+
+`reset-store` is destructive: without `-y`, it requires typing `yes` to confirm deletion.
 
 ## Commands
 
@@ -142,6 +147,9 @@ The project persists store metadata (`embeddings/store_meta.json`) and validates
 - query/document template versions
 
 `search init` defines the store profile. `search embed` and `search search` reuse it automatically.
+
+Re-running `search init` against an existing embeddings directory reports the
+current store metadata in the CLI before validating compatibility.
 
 On mismatch, embedding/search fails fast with a clear reset instruction. To change the profile, use a new embeddings directory or run `uv run search reset-store -y` followed by `uv run search init`.
 
