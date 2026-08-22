@@ -101,6 +101,107 @@ def _iter_supported_files(docs_dir: Path) -> list[Path]:
     )
 
 
+def _build_pending_embed_tasks(
+    docs_dir: Path,
+    *,
+    embed_dir: Path,
+    collection,
+) -> list[_PendingEmbedTask]:
+    """Plan all pending embedding tasks using the current store state."""
+    from search_anything import store as _store  # noqa: PLC0415
+
+    pending: list[_PendingEmbedTask] = []
+    for source_path in _iter_supported_files(docs_dir):
+        suffix = source_path.suffix.lower()
+        doc_hash = compute_doc_hash(source_path)
+
+        if suffix in _PDF_SUFFIXES:
+            images_dir = get_doc_images_dir(embed_dir, doc_hash)
+            with fitz.open(source_path) as doc:
+                page_count = len(doc)
+            for page_idx in range(page_count):
+                page_id = f"{doc_hash}_{page_idx}"
+                if not _store.page_exists(collection, page_id):
+                    pending.append(
+                        _PendingEmbedTask(
+                            page_id=page_id,
+                            source_path=source_path,
+                            doc_hash=doc_hash,
+                            kind="pdf",
+                            ordinal=page_idx,
+                            images_dir=images_dir,
+                        )
+                    )
+            continue
+
+        if suffix in _TEXT_SUFFIXES:
+            for idx, chunk in enumerate(_chunk_text_file(source_path)):
+                page_id = f"{doc_hash}_txt_{idx}"
+                if not _store.page_exists(collection, page_id):
+                    pending.append(
+                        _PendingEmbedTask(
+                            page_id=page_id,
+                            source_path=source_path,
+                            doc_hash=doc_hash,
+                            kind="text",
+                            ordinal=idx,
+                            text_chunk=chunk,
+                        )
+                    )
+            continue
+
+        if suffix in _IMAGE_MIME_BY_SUFFIX:
+            page_id = f"{doc_hash}_img_0"
+            if not _store.page_exists(collection, page_id):
+                pending.append(
+                    _PendingEmbedTask(
+                        page_id=page_id,
+                        source_path=source_path,
+                        doc_hash=doc_hash,
+                        kind="image",
+                        ordinal=0,
+                        mime_type=_resolve_media_mime(source_path),
+                    )
+                )
+            continue
+
+        if suffix in _AUDIO_MIME_BY_SUFFIX:
+            windows = _build_audio_byte_windows(source_path.stat().st_size)
+            for idx, byte_range in enumerate(windows):
+                page_id = f"{doc_hash}_aud_{idx}"
+                if not _store.page_exists(collection, page_id):
+                    pending.append(
+                        _PendingEmbedTask(
+                            page_id=page_id,
+                            source_path=source_path,
+                            doc_hash=doc_hash,
+                            kind="audio",
+                            ordinal=idx,
+                            mime_type=_resolve_media_mime(source_path),
+                            byte_range=byte_range,
+                        )
+                    )
+            continue
+
+        if suffix in _VIDEO_MIME_BY_SUFFIX:
+            for idx, offsets in enumerate(_VIDEO_SEGMENT_WINDOWS):
+                page_id = f"{doc_hash}_vid_{idx}"
+                if not _store.page_exists(collection, page_id):
+                    pending.append(
+                        _PendingEmbedTask(
+                            page_id=page_id,
+                            source_path=source_path,
+                            doc_hash=doc_hash,
+                            kind="video",
+                            ordinal=idx,
+                            mime_type=_resolve_media_mime(source_path),
+                            video_offsets=offsets,
+                        )
+                    )
+
+    return pending
+
+
 def _resolve_media_mime(path: Path) -> str:
     """Return a best-effort MIME type for supported non-text media files."""
     suffix = path.suffix.lower()
@@ -516,7 +617,7 @@ def embed_all_pdfs(
     by stable IDs so the ingestion remains incremental across repeated runs.
 
     Args:
-        docs_dir: Directory containing source PDF files.
+        docs_dir: Directory containing source files.
         embed_dir: Root directory for embedding artefacts (image cache + DB).
         api_key: Google API key; overrides the ``GOOGLE_API_KEY``
             environment variable and any ``.env`` file.
@@ -588,95 +689,11 @@ def embed_all_pdfs(
     settings_hash = compute_settings_hash(store_metadata=stored_profile)
     collection = _store.get_collection(embed_dir)
 
-    # Build all pending tasks for recursive multimodal ingestion.
-    pending: list[_PendingEmbedTask] = []
-    for source_path in source_files:
-        suffix = source_path.suffix.lower()
-        doc_hash = compute_doc_hash(source_path)
-
-        if suffix in _PDF_SUFFIXES:
-            images_dir = get_doc_images_dir(embed_dir, doc_hash)
-            with fitz.open(source_path) as doc:
-                page_count = len(doc)
-            for page_idx in range(page_count):
-                page_id = f"{doc_hash}_{page_idx}"
-                if not _store.page_exists(collection, page_id):
-                    pending.append(
-                        _PendingEmbedTask(
-                            page_id=page_id,
-                            source_path=source_path,
-                            doc_hash=doc_hash,
-                            kind="pdf",
-                            ordinal=page_idx,
-                            images_dir=images_dir,
-                        )
-                    )
-            continue
-
-        if suffix in _TEXT_SUFFIXES:
-            for idx, chunk in enumerate(_chunk_text_file(source_path)):
-                page_id = f"{doc_hash}_txt_{idx}"
-                if not _store.page_exists(collection, page_id):
-                    pending.append(
-                        _PendingEmbedTask(
-                            page_id=page_id,
-                            source_path=source_path,
-                            doc_hash=doc_hash,
-                            kind="text",
-                            ordinal=idx,
-                            text_chunk=chunk,
-                        )
-                    )
-            continue
-
-        if suffix in _IMAGE_MIME_BY_SUFFIX:
-            page_id = f"{doc_hash}_img_0"
-            if not _store.page_exists(collection, page_id):
-                pending.append(
-                    _PendingEmbedTask(
-                        page_id=page_id,
-                        source_path=source_path,
-                        doc_hash=doc_hash,
-                        kind="image",
-                        ordinal=0,
-                        mime_type=_resolve_media_mime(source_path),
-                    )
-                )
-            continue
-
-        if suffix in _AUDIO_MIME_BY_SUFFIX:
-            windows = _build_audio_byte_windows(source_path.stat().st_size)
-            for idx, byte_range in enumerate(windows):
-                page_id = f"{doc_hash}_aud_{idx}"
-                if not _store.page_exists(collection, page_id):
-                    pending.append(
-                        _PendingEmbedTask(
-                            page_id=page_id,
-                            source_path=source_path,
-                            doc_hash=doc_hash,
-                            kind="audio",
-                            ordinal=idx,
-                            mime_type=_resolve_media_mime(source_path),
-                            byte_range=byte_range,
-                        )
-                    )
-            continue
-
-        if suffix in _VIDEO_MIME_BY_SUFFIX:
-            for idx, offsets in enumerate(_VIDEO_SEGMENT_WINDOWS):
-                page_id = f"{doc_hash}_vid_{idx}"
-                if not _store.page_exists(collection, page_id):
-                    pending.append(
-                        _PendingEmbedTask(
-                            page_id=page_id,
-                            source_path=source_path,
-                            doc_hash=doc_hash,
-                            kind="video",
-                            ordinal=idx,
-                            mime_type=_resolve_media_mime(source_path),
-                            video_offsets=offsets,
-                        )
-                    )
+    pending = _build_pending_embed_tasks(
+        docs_dir,
+        embed_dir=embed_dir,
+        collection=collection,
+    )
 
     if not pending:
         return []

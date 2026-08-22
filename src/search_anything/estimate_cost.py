@@ -140,6 +140,65 @@ def count_multimodal_inputs(docs_dir: Path = DEFAULT_DOCS_DIR) -> dict:
     }
 
 
+def estimate_pending_cost_from_tasks(
+    tasks: list,
+    *,
+    dpi: int = DEFAULT_DPI,
+) -> dict:
+    """Estimate embedding cost for a list of pending multimodal tasks."""
+    per_file: dict[str, int] = {}
+    audio_seconds = 0.0
+    image_count = 0
+    text_tokens = 0
+    video_frames = 0
+
+    for task in tasks:
+        if task.kind == "pdf":
+            per_file[task.source_path.name] = per_file.get(task.source_path.name, 0) + 1
+            continue
+
+        if task.kind == "image":
+            image_count += 1
+            continue
+
+        if task.kind == "text":
+            text_tokens += _estimate_text_tokens_from_content(task.text_chunk or "")
+            continue
+
+        if task.kind == "audio":
+            if task.byte_range is None:
+                byte_count = task.source_path.stat().st_size
+            else:
+                start, end = task.byte_range
+                byte_count = max(end - start, 0)
+            audio_seconds += byte_count / _ASSUMED_AUDIO_BYTES_PER_SECOND
+            continue
+
+        if task.kind == "video":
+            video_frames += _VIDEO_FRAMES_PER_SEGMENT
+
+    modalities = {
+        "pdf_pages": sum(per_file.values()),
+        "images": image_count,
+        "text_tokens": int(text_tokens),
+        "audio_seconds": round(audio_seconds, 2),
+        "video_frames": int(video_frames),
+    }
+    multimodal = estimate_multimodal_cost_from_counts(modalities)
+
+    return {
+        "per_file": dict(sorted(per_file.items())),
+        "pages": modalities["pdf_pages"],
+        "tokens_per_page": estimate_tokens_per_page(dpi),
+        "total_tokens": multimodal["total_tokens"],
+        "estimated_usd": multimodal["estimated_usd"],
+        "modalities": modalities,
+        "token_breakdown": multimodal["token_breakdown"],
+        "per_modality_usd": multimodal["per_modality_usd"],
+        "pending_tasks": len(tasks),
+    }
+
+
 def estimate_multimodal_cost_from_counts(counts: dict) -> dict:
     """Estimate multimodal embedding cost from modality unit counts."""
     token_breakdown = {

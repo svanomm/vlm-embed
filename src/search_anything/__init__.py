@@ -1,4 +1,4 @@
-"""Multimodal PDF embedding and semantic search package."""
+"""Multimodal file embedding and semantic search package."""
 
 __all__ = [
     "cli",

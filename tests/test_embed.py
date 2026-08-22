@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+from collections import Counter
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +14,12 @@ import fitz
 import pytest
 
 from search_anything.embed import (
+    _AUDIO_MIME_BY_SUFFIX,
+    _IMAGE_MIME_BY_SUFFIX,
+    _PDF_SUFFIXES,
+    _TEXT_SUFFIXES,
+    _VIDEO_MIME_BY_SUFFIX,
+    _build_pending_embed_tasks,
     compute_doc_hash,
     compute_settings_hash,
     embed_all_pdfs,
@@ -72,6 +79,61 @@ def _init_store_metadata(embed_dir: Path, **overrides) -> dict:
     metadata = _store_metadata(**overrides)
     save_store_metadata(embed_dir, metadata)
     return metadata
+
+
+def _write_supported_file(path: Path) -> Path:
+    """Create a minimal supported file fixture for the given suffix."""
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        return _make_pdf(path, num_pages=1)
+    if suffix in _TEXT_SUFFIXES:
+        path.write_text("sample text", encoding="utf-8")
+        return path
+    if suffix in _AUDIO_MIME_BY_SUFFIX:
+        path.write_bytes(b"x" * 40_000)
+        return path
+
+    path.write_bytes(b"sample-bytes")
+    return path
+
+
+class TestPendingTaskPlanning:
+    @patch("search_anything.store.page_exists", return_value=False)
+    def test_builds_tasks_for_every_supported_extension(
+        self,
+        mock_exists,
+        tmp_path,
+    ):
+        docs_dir = tmp_path / "docs"
+        nested = docs_dir / "nested"
+        nested.mkdir(parents=True)
+
+        for idx, suffix in enumerate(
+            sorted(
+                _PDF_SUFFIXES
+                | _TEXT_SUFFIXES
+                | set(_IMAGE_MIME_BY_SUFFIX)
+                | set(_AUDIO_MIME_BY_SUFFIX)
+                | set(_VIDEO_MIME_BY_SUFFIX)
+            )
+        ):
+            _write_supported_file(nested / f"sample_{idx}{suffix}")
+
+        tasks = _build_pending_embed_tasks(
+            docs_dir,
+            embed_dir=tmp_path / "embed",
+            collection=MagicMock(),
+        )
+
+        kind_counts = Counter(task.kind for task in tasks)
+        assert kind_counts == {
+            "pdf": len(_PDF_SUFFIXES),
+            "text": len(_TEXT_SUFFIXES),
+            "image": len(_IMAGE_MIME_BY_SUFFIX),
+            "audio": len(_AUDIO_MIME_BY_SUFFIX) * 3,
+            "video": len(_VIDEO_MIME_BY_SUFFIX) * 3,
+        }
+        assert mock_exists.call_count == sum(kind_counts.values())
 
 
 # ---------------------------------------------------------------------------

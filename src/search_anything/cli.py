@@ -48,7 +48,7 @@ _BANNER = (
     f"\n{_BOLD}{_CYAN}"
     "╔══════════════════════════════════════╗\n"
     "║      search-anything  v0.1.0         ║\n"
-    "║  Multimodal PDF embedding & search   ║\n"
+    "║  Multimodal file embedding & search  ║\n"
     "╚══════════════════════════════════════╝"
     f"{_R}\n"
 )
@@ -117,38 +117,21 @@ def _estimate_pending_embedding_cost(
     embed_dir: Path,
     dpi: int,
 ) -> dict:
-    """Estimate cost for pending PDF pages discovered recursively."""
-    import fitz  # noqa: PLC0415
-
-    from search_anything.embed import compute_doc_hash  # noqa: PLC0415
-    from search_anything.estimate_cost import estimate_cost_from_page_counts  # noqa: PLC0415
-    from search_anything.store import get_collection, page_exists  # noqa: PLC0415
+    """Estimate cost for pending supported files discovered recursively."""
+    from search_anything.embed import _build_pending_embed_tasks  # noqa: PLC0415
+    from search_anything.estimate_cost import estimate_pending_cost_from_tasks  # noqa: PLC0415
+    from search_anything.store import get_collection  # noqa: PLC0415
 
     if not docs_dir.exists():
         raise FileNotFoundError(f"Docs directory not found: {docs_dir}")
 
-    pdf_files = sorted(docs_dir.rglob("*.pdf"))
-    if not pdf_files:
-        return estimate_cost_from_page_counts({}, dpi=dpi)
-
     collection = get_collection(embed_dir)
-    per_file: dict[str, int] = {}
-
-    for pdf_path in pdf_files:
-        doc_hash = compute_doc_hash(pdf_path)
-        with fitz.open(pdf_path) as doc:
-            page_count = len(doc)
-
-        pending_pages = 0
-        for page_idx in range(page_count):
-            page_id = f"{doc_hash}_{page_idx}"
-            if not page_exists(collection, page_id):
-                pending_pages += 1
-
-        if pending_pages > 0:
-            per_file[pdf_path.name] = pending_pages
-
-    return estimate_cost_from_page_counts(per_file, dpi=dpi)
+    pending_tasks = _build_pending_embed_tasks(
+        docs_dir,
+        embed_dir=embed_dir,
+        collection=collection,
+    )
+    return estimate_pending_cost_from_tasks(pending_tasks, dpi=dpi)
 
 
 # ---------------------------------------------------------------------------
@@ -236,29 +219,42 @@ def cmd_embed(args: argparse.Namespace) -> int:
     embed_dir = Path(args.embed_dir)
     metadata = require_store_metadata(embed_dir)
 
-    print(f"\n{_BOLD}Estimating embedding cost for pending PDF pages…{_R}\n")
+    print(f"\n{_BOLD}Estimating embedding cost for pending supported files…{_R}\n")
     estimate = _estimate_pending_embedding_cost(
         docs_dir=docs_dir,
         embed_dir=embed_dir,
         dpi=metadata["dpi"],
     )
 
-    if estimate["per_file"]:
+    modalities = estimate.get("modalities", {})
+    if estimate.get("pending_tasks", 0) > 0:
         for filename, pages in estimate["per_file"].items():
-            print(f"  {_DIM}{filename}:{_R} {pages} pending page(s)")
+            print(f"  {_DIM}[pdf]{_R} {filename}: {pages} pending page(s)")
 
-        print(f"\n  Pending pages:   {_BOLD}{estimate['pages']}{_R}")
-        print(f"  Tokens/page:     {_BOLD}{estimate['tokens_per_page']:,}{_R}")
+        print("\n  Pending modality units:")
+        print(f"    PDFs (pages):  {_BOLD}{modalities.get('pdf_pages', 0)}{_R}")
+        print(f"    Images:        {_BOLD}{modalities.get('images', 0)}{_R}")
+        print(f"    Text tokens:   {_BOLD}{modalities.get('text_tokens', 0):,}{_R}")
+        print(f"    Audio seconds: {_BOLD}{modalities.get('audio_seconds', 0):,.2f}{_R}")
+        print(f"    Video frames:  {_BOLD}{modalities.get('video_frames', 0):,}{_R}")
+
+        token_breakdown = estimate.get("token_breakdown", {})
+        per_modality_usd = estimate.get("per_modality_usd", {})
+        print("\n  Token-equivalent breakdown:")
+        for modality in ("pdf", "image", "text", "audio", "video"):
+            tokens = token_breakdown.get(modality, 0)
+            cost = per_modality_usd.get(modality, 0.0)
+            print(f"    {modality:>5}: {_BOLD}{tokens:,}{_R} tokens (~${cost:.4f})")
+
         print(f"  Total tokens:    {_BOLD}{estimate['total_tokens']:,}{_R}")
         print(f"  Estimated cost:  {_BOLD}{_GREEN}${estimate['estimated_usd']:.4f}{_R}")
         print(
-            f"\n  {_DIM}Disclaimer: estimate based on ~${0.2}/M tokens at {metadata['dpi']} DPI "
-            f"(US Letter page size). Actual cost may vary.{_R}\n"
+            f"\n  {_DIM}Disclaimer: estimate uses midpoint token assumptions and "
+            f"~${0.2}/M token-equivalents. Actual provider billing may vary.{_R}\n"
         )
     else:
         print(
-            f"  {_YELLOW}No pending PDF pages found for cost estimation.{_R}\n"
-            f"  {_DIM}Non-PDF files may still produce new embeddings.{_R}\n"
+            f"  {_YELLOW}No pending supported files found for cost estimation.{_R}\n"
         )
 
     if not getattr(args, "yes", False) and not _prompt_yes_no(
@@ -542,7 +538,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # --- estimate-cost ---
     p_est = sub.add_parser(
-        "estimate-cost", help="Estimate embedding cost for PDFs in docs/."
+        "estimate-cost", help="Estimate embedding cost for supported files in docs/."
     )
     p_est.add_argument("--docs-dir", default=str(DEFAULT_DOCS_DIR))
     p_est.add_argument(

@@ -5,9 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import fitz
+import pytest
 
 from search_anything.estimate_cost import (
     _PRICE_PER_M_TOKENS,
+    _AUDIO_SUFFIXES,
+    _IMAGE_SUFFIXES,
+    _TEXT_SUFFIXES,
+    _VIDEO_SUFFIXES,
     count_multimodal_inputs,
     count_pdf_pages,
     estimate_cost,
@@ -31,6 +36,43 @@ def _make_pdf(path: Path, num_pages: int = 1) -> Path:
     doc.save(str(path))
     doc.close()
     return path
+
+
+def _write_supported_file(path: Path) -> Path:
+    """Create a minimal fixture file for a supported extension."""
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        return _make_pdf(path, num_pages=1)
+    if suffix in _TEXT_SUFFIXES:
+        path.write_text("sample text", encoding="utf-8")
+        return path
+    if suffix in _AUDIO_SUFFIXES:
+        path.write_bytes(b"x" * 40_000)
+        return path
+
+    path.write_bytes(b"sample-bytes")
+    return path
+
+
+_SUPPORTED_EXTENSION_CASES = [
+    pytest.param(".pdf", "pdf_pages", 1, id="pdf"),
+    *[
+        pytest.param(suffix, "images", 1, id=suffix.lstrip("."))
+        for suffix in sorted(_IMAGE_SUFFIXES)
+    ],
+    *[
+        pytest.param(suffix, "text_tokens", None, id=suffix.lstrip("."))
+        for suffix in sorted(_TEXT_SUFFIXES)
+    ],
+    *[
+        pytest.param(suffix, "audio_seconds", None, id=suffix.lstrip("."))
+        for suffix in sorted(_AUDIO_SUFFIXES)
+    ],
+    *[
+        pytest.param(suffix, "video_frames", 120, id=suffix.lstrip("."))
+        for suffix in sorted(_VIDEO_SUFFIXES)
+    ],
+]
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +193,30 @@ class TestCountMultimodalInputs:
         assert counts["audio_seconds"] > 0.0
         assert counts["video_frames"] == 120
 
+    @pytest.mark.parametrize(
+        ("suffix", "expected_key", "expected_value"),
+        _SUPPORTED_EXTENSION_CASES,
+    )
+    def test_counts_each_supported_extension(
+        self,
+        tmp_path,
+        suffix,
+        expected_key,
+        expected_value,
+    ):
+        _write_supported_file(tmp_path / f"sample{suffix}")
+
+        counts = count_multimodal_inputs(tmp_path)
+
+        for key, value in counts.items():
+            if key == expected_key:
+                if expected_value is None:
+                    assert value > 0
+                else:
+                    assert value == expected_value
+            else:
+                assert value == 0 or value == 0.0
+
 
 class TestEstimateMultimodalCostFromCounts:
     def test_outputs_expected_keys(self):
@@ -258,6 +324,15 @@ class TestEstimateCost:
         assert result["modalities"]["pdf_pages"] == 1
         assert result["modalities"]["images"] == 1
         assert result["modalities"]["text_tokens"] > 0
+
+    @pytest.mark.parametrize("suffix", [case.values[0] for case in _SUPPORTED_EXTENSION_CASES])
+    def test_supported_extension_always_contributes_cost(self, tmp_path, suffix):
+        _write_supported_file(tmp_path / f"sample{suffix}")
+
+        result = estimate_cost(docs_dir=tmp_path, dpi=200)
+
+        assert result["total_tokens"] > 0
+        assert result["estimated_usd"] > 0.0
 
     def test_default_docs_dir_used_when_not_specified(self):
         # Python evaluates default argument values at definition time, so we

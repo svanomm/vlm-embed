@@ -364,9 +364,31 @@ class TestCmdEmbed:
     _ESTIMATE_RETURN = {
         "per_file": {"a.pdf": 3},
         "pages": 3,
-        "tokens_per_page": 58593,
-        "total_tokens": 175779,
-        "estimated_usd": 0.079,
+        "tokens_per_page": 258,
+        "total_tokens": 1032,
+        "estimated_usd": 0.0002064,
+        "modalities": {
+            "pdf_pages": 3,
+            "images": 1,
+            "text_tokens": 0,
+            "audio_seconds": 0.0,
+            "video_frames": 0,
+        },
+        "token_breakdown": {
+            "pdf": 774,
+            "image": 258,
+            "text": 0,
+            "audio": 0,
+            "video": 0,
+        },
+        "per_modality_usd": {
+            "pdf": 0.0001548,
+            "image": 0.0000516,
+            "text": 0.0,
+            "audio": 0.0,
+            "video": 0.0,
+        },
+        "pending_tasks": 4,
     }
 
     def _run(
@@ -489,14 +511,76 @@ class TestCmdEmbed:
         mock_input.assert_not_called()
         mock_fn.assert_called_once()
 
-    def test_returns_zero_when_no_pending_pages(self):
+    def test_reports_pending_image_estimate_when_no_pdf_pages(self, capsys):
+        args = _ns(yes=True)
+        estimate_return = {
+            "per_file": {},
+            "pages": 0,
+            "tokens_per_page": 258,
+            "total_tokens": 258,
+            "estimated_usd": 0.0000516,
+            "modalities": {
+                "pdf_pages": 0,
+                "images": 1,
+                "text_tokens": 0,
+                "audio_seconds": 0.0,
+                "video_frames": 0,
+            },
+            "token_breakdown": {
+                "pdf": 0,
+                "image": 258,
+                "text": 0,
+                "audio": 0,
+                "video": 0,
+            },
+            "per_modality_usd": {
+                "pdf": 0.0,
+                "image": 0.0000516,
+                "text": 0.0,
+                "audio": 0.0,
+                "video": 0.0,
+            },
+            "pending_tasks": 1,
+        }
+
+        rc, mock_fn = self._run(args, estimate_return=estimate_return)
+
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "No pending supported files found" not in out
+        assert "Images:" in out
+        mock_fn.assert_called_once()
+
+    def test_returns_zero_when_no_pending_supported_files(self):
         args = _ns(yes=False)
         estimate_return = {
             "per_file": {},
             "pages": 0,
-            "tokens_per_page": 58593,
+            "tokens_per_page": 258,
             "total_tokens": 0,
             "estimated_usd": 0.0,
+            "modalities": {
+                "pdf_pages": 0,
+                "images": 0,
+                "text_tokens": 0,
+                "audio_seconds": 0.0,
+                "video_frames": 0,
+            },
+            "token_breakdown": {
+                "pdf": 0,
+                "image": 0,
+                "text": 0,
+                "audio": 0,
+                "video": 0,
+            },
+            "per_modality_usd": {
+                "pdf": 0.0,
+                "image": 0.0,
+                "text": 0.0,
+                "audio": 0.0,
+                "video": 0.0,
+            },
+            "pending_tasks": 0,
         }
         rc, mock_fn = self._run(args, estimate_return=estimate_return)
         assert rc == 0
