@@ -39,11 +39,12 @@ _PLACEHOLDER_TEXT = "Image not available"
 def _load_image(image_cache_path: str):
     """Return a PIL image from *image_cache_path*, or ``None`` on failure."""
     try:
-        from PIL import Image  # PIL is a transitive dep of gradio
+        from PIL import Image, ImageOps  # PIL is a transitive dep of gradio
 
         path = Path(image_cache_path)
         if path.is_file():
-            return Image.open(path)
+            with Image.open(path) as image:
+                return ImageOps.exif_transpose(image).copy()
     except Exception:
         pass
     return None
@@ -183,16 +184,18 @@ def _build_database_summary(collection, store_metadata: dict | None = None) -> s
     ]
     if store_metadata is not None:
         lines.append(f"- Retrieval task: {store_metadata['retrieval_task']}")
-    lines.extend(
-        [
-            f"- PDFs: {file_counts['pdf']}",
-            f"- Text files: {file_counts['text']}",
-            f"- Images: {file_counts['image']}",
-            f"- Audio files: {file_counts['audio']}",
-            f"- Video files: {file_counts['video']}",
-            f"- Other files: {file_counts['unknown']}",
-        ]
-    )
+    if file_counts['pdf'] > 0:
+        lines.append(f"- PDFs: {file_counts['pdf']}")
+    if file_counts['text'] > 0:
+        lines.append(f"- Text files: {file_counts['text']}")
+    if file_counts['image'] > 0:
+        lines.append(f"- Images: {file_counts['image']}")
+    if file_counts['audio'] > 0:
+        lines.append(f"- Audio files: {file_counts['audio']}")
+    if file_counts['video'] > 0:
+        lines.append(f"- Video files: {file_counts['video']}")
+    if file_counts['unknown'] > 0:
+        lines.append(f"- Other files: {file_counts['unknown']}")
     return "\n".join(lines)
 
 

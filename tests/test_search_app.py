@@ -184,6 +184,20 @@ class TestLoadImage:
         assert result is not None
         assert isinstance(result, Image.Image)
 
+    def test_applies_exif_orientation_for_tagged_jpeg(self, tmp_path):
+        from PIL import Image
+
+        from search_anything.search_app import _load_image
+
+        img_path = tmp_path / "portrait.jpg"
+        exif = Image.Exif()
+        exif[274] = 6
+        Image.new("RGB", (10, 20), color=(255, 0, 0)).save(str(img_path), exif=exif)
+
+        result = _load_image(str(img_path))
+        assert result is not None
+        assert result.size == (20, 10)
+
 
 # ---------------------------------------------------------------------------
 # _build_gallery_items
